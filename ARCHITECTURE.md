@@ -257,7 +257,11 @@ Do not use a dependency injection framework. Do not use a dependency injection c
 
 Configure a service only through environment variables.
 
-Do not use a configuration file in production.
+Do not use a configuration file in production for service process settings (host, port, timeouts,
+pool limits). Declarative domain manifests such as `portal`'s gateway routing `.yaml` are domain
+input data loaded via a driven port in `portal-adapters` (pointed to by a `SERVICE_*` environment
+variable), never a replacement for `SERVICE_*` process configuration — see
+[ADR-0004](docs/adr/0004-dbless-declarative-yaml-gateway.md).
 
 Use the `config` crate to load environment variables into a typed struct.
 
