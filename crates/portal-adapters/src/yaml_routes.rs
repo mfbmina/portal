@@ -1,0 +1,230 @@
+//! Declarative YAML routing manifest loader implementing [`RouteConfigSource`].
+
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use portal_core::Error;
+use portal_core::gateway::model::{
+    GatewayConfig, MethodPattern, PathPattern, RoutingRule, ServiceTarget, TargetOverride,
+    UpstreamBaseUrl,
+};
+use portal_core::gateway::ports::RouteConfigSource;
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGatewayYaml {
+    services: Vec<RawServiceYaml>,
+    rules: Vec<RawRuleYaml>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawServiceYaml {
+    name: String,
+    url: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRuleYaml {
+    name: String,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    methods: Vec<String>,
+    service: String,
+    #[serde(default)]
+    target: Option<RawTargetYaml>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTargetYaml {
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+/// Loads [`GatewayConfig`] from a YAML file on disk.
+#[derive(Debug, Clone)]
+pub struct YamlRouteConfigSource {
+    path: PathBuf,
+}
+
+impl YamlRouteConfigSource {
+    /// Creates a new loader reading from `path`.
+    #[must_use]
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// Returns the configured manifest file path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Parses and validates a YAML string into [`GatewayConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Validation`] if the YAML syntax, schema, or domain fields are invalid.
+    pub fn parse_str(yaml: &str) -> Result<GatewayConfig, Error> {
+        let raw: RawGatewayYaml = serde_saphyr::from_str(yaml)
+            .map_err(|err| Error::Validation(format!("invalid gateway YAML: {err}")))?;
+
+        let services = raw
+            .services
+            .into_iter()
+            .map(|svc| {
+                Ok(ServiceTarget {
+                    name: svc.name,
+                    url: UpstreamBaseUrl::parse(&svc.url)?,
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+
+        let rules = raw
+            .rules
+            .into_iter()
+            .map(convert_rule)
+            .collect::<Result<Vec<_>, Error>>()?;
+
+        Ok(GatewayConfig { services, rules })
+    }
+}
+
+fn convert_rule(raw: RawRuleYaml) -> Result<RoutingRule, Error> {
+    let paths = if raw.paths.is_empty() {
+        vec![PathPattern::Any]
+    } else {
+        raw.paths
+            .iter()
+            .map(|p| PathPattern::parse(p))
+            .collect::<Result<Vec<_>, Error>>()?
+    };
+
+    let methods = if raw.methods.is_empty() {
+        vec![MethodPattern::Any]
+    } else {
+        raw.methods
+            .iter()
+            .map(|m| MethodPattern::parse(m))
+            .collect::<Result<Vec<_>, Error>>()?
+    };
+
+    let target = match raw.target {
+        Some(t) => TargetOverride::from_raw(t.method.as_deref(), t.path.as_deref())?,
+        None => TargetOverride::default(),
+    };
+
+    Ok(RoutingRule {
+        name: raw.name,
+        paths,
+        methods,
+        service: raw.service,
+        target,
+    })
+}
+
+#[async_trait]
+impl RouteConfigSource for YamlRouteConfigSource {
+    #[tracing::instrument(name = "yaml_routes.load", skip(self), fields(path = %self.path.display()))]
+    async fn load(&self) -> Result<GatewayConfig, Error> {
+        let contents = tokio::fs::read_to_string(&self.path).await.map_err(|err| {
+            Error::Infrastructure(format!(
+                "failed to read gateway config {:?}: {err}",
+                self.path.display()
+            ))
+        })?;
+        Self::parse_str(&contents)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use portal_core::gateway::RoutingTable;
+    use portal_core::gateway::model::HttpMethod;
+
+    use super::*;
+
+    #[test]
+    fn parses_services_and_rules_with_omitted_fields_and_wildcards() {
+        let yaml = r#"
+services:
+  - name: foo
+    url: http://127.0.0.1:9002
+rules:
+  - name: catch-all
+    service: foo
+  - name: exact-override
+    paths: ["/legacy"]
+    methods: ["GET"]
+    service: foo
+    target:
+      method: "POST"
+      path: "/v2/modern"
+"#;
+
+        let cfg = YamlRouteConfigSource::parse_str(yaml).unwrap();
+        let table = RoutingTable::compile(cfg).unwrap();
+        assert_eq!(table.route_count(), 2);
+
+        let exact = table.match_request("/legacy", HttpMethod::Get).unwrap();
+        assert_eq!(exact.rule_name, "exact-override");
+        assert_eq!(exact.method, HttpMethod::Post);
+        assert_eq!(exact.upstream_path, "/v2/modern");
+
+        let fallback = table.match_request("/other", HttpMethod::Patch).unwrap();
+        assert_eq!(fallback.rule_name, "catch-all");
+        assert_eq!(fallback.method, HttpMethod::Patch);
+        assert_eq!(fallback.upstream_path, "/other");
+    }
+
+    #[test]
+    fn rejects_unknown_yaml_fields_such_as_typo_path() {
+        let yaml = r#"
+services:
+  - name: foo
+    url: http://127.0.0.1:9002
+rules:
+  - name: typo-rule
+    path: ["/v1/users"]
+    service: foo
+"#;
+        let err = YamlRouteConfigSource::parse_str(yaml).unwrap_err();
+        assert!(matches!(err, Error::Validation(_)));
+    }
+
+    #[test]
+    fn handles_hostile_and_malformed_yaml_without_panicking() {
+        for bad in ["", "not: [valid: yaml", "services: 123", "\0\0\0"] {
+            let err = YamlRouteConfigSource::parse_str(bad).unwrap_err();
+            assert!(matches!(err, Error::Validation(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn loads_yaml_file_from_disk_and_errors_when_missing() {
+        let missing = std::env::temp_dir().join("portal-nonexistent-rules.yaml");
+        let source = YamlRouteConfigSource::new(&missing);
+        let err = source.load().await.unwrap_err();
+        assert!(matches!(err, Error::Infrastructure(_)));
+
+        let temp_file =
+            std::env::temp_dir().join(format!("portal-valid-rules-{}.yaml", std::process::id()));
+        tokio::fs::write(
+            &temp_file,
+            "services:\n  - name: foo\n    url: http://127.0.0.1:9002\nrules:\n  - name: all\n    service: foo\n",
+        )
+        .await
+        .unwrap();
+
+        let cfg = YamlRouteConfigSource::new(&temp_file).load().await.unwrap();
+        let _ = tokio::fs::remove_file(&temp_file).await;
+        assert_eq!(cfg.services.len(), 1);
+        assert_eq!(cfg.rules.len(), 1);
+    }
+}

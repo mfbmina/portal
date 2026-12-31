@@ -3,6 +3,12 @@
 pub mod config;
 pub mod routes;
 
+use std::sync::Arc;
+
+use portal_adapters::yaml_routes::YamlRouteConfigSource;
+use portal_core::Error as CoreError;
+use portal_core::gateway::RoutingTable;
+use portal_core::gateway::ports::RouteConfigSource;
 use portal_runtime::readiness::Readiness;
 use thiserror::Error;
 use tokio::sync::watch;
@@ -16,6 +22,10 @@ pub enum Error {
     #[error("configuration error: {0}")]
     Config(#[from] ::config::ConfigError),
 
+    /// Declarative routing manifest failed to load or validate.
+    #[error("gateway manifest error: {0}")]
+    Gateway(#[from] CoreError),
+
     /// HTTP listener or server error.
     #[error("http server error: {0}")]
     Http(#[from] std::io::Error),
@@ -25,7 +35,7 @@ pub enum Error {
 ///
 /// # Errors
 ///
-/// Returns [`Error`] if configuration loading or listener binding fails.
+/// Returns [`Error`] if configuration loading, manifest validation, or listener binding fails.
 pub async fn run() -> Result<(), Error> {
     let cfg = ApiConfig::load()?;
     let service_name = cfg.runtime.name.clone();
@@ -34,7 +44,21 @@ pub async fn run() -> Result<(), Error> {
     portal_runtime::run(&service_name, &env, || boot(cfg)).await
 }
 
+async fn load_routing_table(path: &str) -> Result<Arc<RoutingTable>, Error> {
+    let source = YamlRouteConfigSource::new(path);
+    let gateway_cfg = source.load().await?;
+    let table = RoutingTable::compile(gateway_cfg)?;
+    Ok(Arc::new(table))
+}
+
 async fn boot(cfg: ApiConfig) -> Result<(), Error> {
+    let routing_table = load_routing_table(&cfg.gateway.config_path).await?;
+    tracing::info!(
+        routes = routing_table.route_count(),
+        path = %cfg.gateway.config_path,
+        "loaded gateway routing table"
+    );
+
     // DB-less gateway readiness (ADR-0004): upstream services are deliberately
     // excluded from `/readyz` so one unhealthy backend never removes the entire
     // gateway from rotation.
@@ -74,5 +98,28 @@ mod tests {
     async fn gateway_readiness_probe_reports_ready() {
         let probe = gateway_readiness_probe();
         assert!(probe().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn load_routing_table_validates_yaml_and_rejects_missing_file() {
+        let missing = std::env::temp_dir().join("portal-api-missing-manifest.yaml");
+        let err = load_routing_table(missing.to_str().unwrap())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Gateway(CoreError::Infrastructure(_))));
+
+        let valid = std::env::temp_dir().join(format!(
+            "portal-api-boot-manifest-{}.yaml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &valid,
+            "services:\n  - name: foo\n    url: http://127.0.0.1:9002\nrules:\n  - name: all\n    service: foo\n",
+        )
+        .unwrap();
+
+        let table = load_routing_table(valid.to_str().unwrap()).await.unwrap();
+        let _ = std::fs::remove_file(&valid);
+        assert_eq!(table.route_count(), 1);
     }
 }

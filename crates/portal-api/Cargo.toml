@@ -9,6 +9,8 @@ publish.workspace = true
 axum.workspace = true
 config.workspace = true
 http.workspace = true
+portal-adapters = { path = "../portal-adapters" }
+portal-core = { path = "../portal-core" }
 portal-runtime = { path = "../portal-runtime" }
 serde.workspace = true
 serde_json.workspace = true

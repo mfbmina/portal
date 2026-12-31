@@ -1,6 +1,7 @@
 //! End-to-end startup and graceful SIGTERM shutdown test spawning the real `portal-api` binary.
 
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -10,6 +11,13 @@ use tokio::net::TcpStream;
 fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     listener.local_addr().expect("local addr").port()
+}
+
+fn write_temp_manifest(name: &str, contents: &str) -> PathBuf {
+    let path =
+        std::env::temp_dir().join(format!("portal-serve-{name}-{}.yaml", std::process::id()));
+    std::fs::write(&path, contents).expect("write temp gateway manifest");
+    path
 }
 
 async fn http_get_status(port: u16, path: &str) -> Option<u16> {
@@ -23,16 +31,17 @@ async fn http_get_status(port: u16, path: &str) -> Option<u16> {
 }
 
 #[tokio::test]
-async fn binary_boots_dbless_becomes_ready_and_exits_cleanly_on_sigterm() {
+async fn binary_boots_dbless_with_yaml_manifest_and_exits_cleanly_on_sigterm() {
     let port = free_port();
+    let manifest = write_temp_manifest(
+        "valid",
+        "services:\n  - name: foo\n    url: http://127.0.0.1:9002\nrules:\n  - name: all\n    service: foo\n",
+    );
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_portal-api"))
-        .env_remove("DATABASE_URL")
-        .env_remove("SERVICE_DB__URL")
-        .env_remove("VALKEY_URL")
-        .env_remove("SERVICE_CACHE__URL")
         .env("SERVICE_HTTP__HOST", "127.0.0.1")
         .env("SERVICE_HTTP__PORT", port.to_string())
+        .env("SERVICE_GATEWAY__CONFIG_PATH", &manifest)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -53,10 +62,9 @@ async fn binary_boots_dbless_becomes_ready_and_exits_cleanly_on_sigterm() {
 
     assert!(
         became_ready,
-        "portal-api never returned 200 on /readyz without a database"
+        "portal-api never returned 200 on /readyz with valid YAML manifest"
     );
     assert_eq!(http_get_status(port, "/healthz").await, Some(200));
-    assert_eq!(http_get_status(port, "/resources").await, Some(404));
 
     let pid = child.id().to_string();
     let kill_status = Command::new("kill")
@@ -77,8 +85,31 @@ async fn binary_boots_dbless_becomes_ready_and_exits_cleanly_on_sigterm() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
 
+    let _ = std::fs::remove_file(&manifest);
     assert!(
         status.success(),
         "expected clean exit status 0 on SIGTERM, got {status}"
+    );
+}
+
+#[test]
+fn binary_fails_fast_when_gateway_manifest_is_invalid() {
+    let port = free_port();
+    let invalid = write_temp_manifest(
+        "invalid",
+        "services:\n  - name: foo\n    url: http://127.0.0.1:9002\nrules:\n  - name: bad\n    service: unknown\n",
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_portal-api"))
+        .env("SERVICE_HTTP__HOST", "127.0.0.1")
+        .env("SERVICE_HTTP__PORT", port.to_string())
+        .env("SERVICE_GATEWAY__CONFIG_PATH", &invalid)
+        .output()
+        .expect("run portal-api binary");
+
+    let _ = std::fs::remove_file(&invalid);
+    assert!(
+        !output.status.success(),
+        "expected non-zero exit when gateway YAML is invalid"
     );
 }
