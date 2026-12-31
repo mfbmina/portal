@@ -20,7 +20,7 @@ test-unit:
 # Run all workspace tests
 test: test-unit
 
-# Run integration tests against Postgres and Valkey
+# Run integration tests
 integration:
     cargo test --workspace --tests --locked
 
@@ -31,25 +31,13 @@ vuln:
 # Run all local quality gates
 gates: fmt-check lint test-unit vuln
 
-# Start local dev stack (Postgres, Valkey, Jaeger)
+# Start local dev stack (Jaeger)
 up:
     docker compose up -d
 
 # Stop local dev stack
 down:
     docker compose down
-
-# Scaffold a new forward-only refinery SQL migration
-migrate-create slug:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    dir="crates/portal-adapters/migrations"
-    mkdir -p "$dir"
-    last=$(ls "$dir"/V*__*.sql 2>/dev/null | sed -E 's/.*\/V([0-9]+)__.*/\1/' | sort -n | tail -1 || echo 0)
-    next=$((last + 1))
-    file="$dir/V${next}__{{slug}}.sql"
-    printf -- "-- Migration V%s: %s (forward-only)\n" "$next" "{{slug}}" > "$file"
-    echo "Created $file"
 
 # Symlink CLAUDE.md to AGENTS.md so tool-specific entrypoints stay in sync
 link-agents:

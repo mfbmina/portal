@@ -222,11 +222,11 @@ A change that violates a rule in `ARCHITECTURE.md` is rejected at review regardl
 
 - **Idioms**: see references above. Rust 2024 edition; `clippy --all-targets -- -D warnings` is the baseline.
 - **Architecture**: see `ARCHITECTURE.md`. `portal-adapters` depends on `portal-core`; never the reverse. Ports are async traits declared in `portal-core`. `portal-runtime` holds the shared spine of a binary — the outer half of `run()`, the config sections every binary reads, the probes, the readiness evaluator and the shutdown signal — and depends on neither of the other two.
-- **Transactions**: a repository port method is one transaction. A domain service method calls at most one, unless it's a find-then-update pair on the *same* aggregate — guarded by optimistic concurrency (a `version` field, `Error::Conflict` on a stale write). No transaction ever spans 2 aggregates; see `ARCHITECTURE.md` § Domain Transactional Boundaries.
+- **Transactions**: when a service uses a database, a repository port method is one transaction. While `portal` operates DB-less ([ADR-0004](docs/adr/0004-dbless-declarative-yaml-gateway.md)), no SQL persistence or transaction boundary is active.
 - **Errors**: small typed enums per crate (`thiserror` or hand-written `Display`/`Error`). Box to `dyn Error` only at the top of `main.rs`. Wrap with `From`/`#[from]` across layers.
-- **Async**: `tokio` + `async-trait` for port traits. Every cancellable I/O takes its cancellation token from the runtime (graceful shutdown via `tokio::select!`).
-- **Observability**: from `opentelemetry`, never hand-rolled — traces, RED metrics and trace-correlated JSON logs from one `init()` plus one `.layer()`. There is deliberately no `observability.rs`; one reappearing is a finding, not a refactor (see `docs/adr/0002-shared-observability-sdk.md`). Driven adapters instrument outbound calls, a database via `portal::db`, and a not-found records `expected` rather than `failed`. `/readyz` pings every driven adapter the service cannot serve without — Postgres in both binaries — and deliberately not the api's Valkey cache, which the service degrades around. It is evaluated by a background task, never on the request path. The reasoning for both, and the SDK API names to use, are in ARCHITECTURE.md § Health Checks; do not restate them here.
-- **Testing**: unit tests next to the code (`#[cfg(test)] mod tests`), integration tests under `tests/` hit real infrastructure (Postgres and Valkey; add whatever a future adapter needs). **No DB mocks.** Central CI runs them against a native Postgres and Valkey.
+- **Async**: `tokio` for async I/O. Every cancellable I/O takes its cancellation token from the runtime (graceful shutdown via `tokio::select!`).
+- **Observability**: from `opentelemetry`, never hand-rolled — traces, RED metrics and trace-correlated JSON logs from one `init()` plus one `.layer()`. There is deliberately no `observability.rs`; one reappearing is a finding, not a refactor (see `docs/adr/0002-shared-observability-sdk.md`). Driven adapters instrument outbound calls, and an expected miss records `expected` rather than `failed`. `/readyz` checks only what the service cannot serve without (gateway configuration in DB-less mode, per [ADR-0004](docs/adr/0004-dbless-declarative-yaml-gateway.md) — never individual upstream backends). It is evaluated by a background task, never on the request path. The reasoning and SDK API names to use are in ARCHITECTURE.md § Health Checks; do not restate them here.
+- **Testing**: unit tests next to the code (`#[cfg(test)] mod tests`), integration tests under `tests/`. **No DB mocks.** Central CI runs `cargo test --workspace --tests --locked` without external DB containers.
 - **Licensing**: every direct + transitive dependency must clear `cargo-deny`. AGPL/BUSL/SSPL = rejected.
 
 ## Gates
@@ -250,21 +250,11 @@ only when `docs/adr/NNNN-*.md` exists — it greps every `*.md` and `*.rs`.
   anything until one PR turns everything green at once. Keep the first push green.
 - **Coverage is 80% total and 80% on the diff, with no exclusions** (only
   generated, mock or vendored code may be excluded). Do not add `coverage-exclude`; write the test.
-- **Start-up is covered by running the real binary.** `tests/serve.rs` in each binary crate spawns
-  it with `CARGO_BIN_EXE_<bin>` against the gate's Postgres, polls `/readyz` until 200, sends
+- **Start-up is covered by running the real binary.** `tests/serve.rs` in `portal-api` spawns
+  it with `CARGO_BIN_EXE_portal-api`, polls `/readyz` until 200, sends
   `kill -TERM` and asserts a clean exit within 10s. That covers `main`, the shared runtime `run`,
   `boot` and `shutdown::signal` together, verifies the SIGTERM requirement of ARCHITECTURE.md, and
-  llvm-cov collects coverage from the spawned binary. A `serve(shutdown)` wrapper was tried and
-  rejected: it left its own one-line `boot()` uncovered, and the diff-coverage threshold is 80 on
-  changed lines. These tests need a database, so they live in `tests/`.
-- **The gate's Postgres has TLS on with a self-signed certificate.** The real pool (`sslmode`
-  `prefer`, empty trust store) correctly fails closed against it, so the start-up tests append
-  `sslmode=disable` to `SERVICE_DB__URL`. TLS stays covered by the pool's own unit tests; do not weaken the
-  pool to make a test pass.
-- **The integration step exports `DATABASE_URL`, `SERVICE_DB__URL`, `DATABASE_OWNER_URL` and, with
-  `integration-valkey: true`, `VALKEY_URL`.** A unit test that builds config through
-  `RuntimeConfig::builder` reads those and fails only in CI; read defaults through
-  `RuntimeConfig::defaults`.
+  llvm-cov collects coverage from the spawned binary.
 
 Deferred work is tracked as a GitHub Project task, never a `TODO` in the source.
 
