@@ -1,0 +1,236 @@
+name: PR Hygiene
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: hygiene-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-title:
+    name: Conventional PR title
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate PR title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          title = os.environ["PR_TITLE"]
+          pattern = re.compile(
+              r"^(feat|fix|refactor|docs|test|chore|style|perf|build|ci)(\([a-z0-9._/-]+\))?!?: [a-z0-9].*$"
+          )
+          errors = []
+          if len(title) > 72:
+              errors.append(f"PR title is {len(title)} chars (max 72).")
+          if title.endswith("."):
+              errors.append("PR title must not end with a trailing period.")
+          if not pattern.match(title):
+              errors.append(
+                  "PR title must follow Conventional Commits: <type>(<scope>): <lowercase description>"
+              )
+          if errors:
+              for e in errors:
+                  print(f"::error::{e}")
+              print(f"Title was: {title!r}")
+              sys.exit(1)
+          print(f"PR title valid: {title}")
+          PY
+
+  pr-size:
+    name: PR size budget
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check PR churn and file count
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HAS_OVERRIDE: ${{ contains(github.event.pull_request.labels.*.name, 'size/override') }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, sys
+
+          base = os.environ["BASE_SHA"]
+          head = os.environ["HEAD_SHA"]
+          override = os.environ["HAS_OVERRIDE"].lower() == "true"
+
+          out = subprocess.check_output(
+              ["git", "diff", "--numstat", f"{base}...{head}"],
+              text=True,
+          )
+          files = 0
+          churn = 0
+          for line in out.splitlines():
+              added, deleted, path = line.split("\t", 2)
+              if path.endswith("Cargo.lock"):
+                  continue
+              files += 1
+              if added != "-" and deleted != "-":
+                  churn += int(added) + int(deleted)
+
+          print(f"PR size: {churn} churn lines across {files} files (override={override})")
+
+          if churn > 1500 or files > 30:
+              msg = (
+                  f"PR exceeds hard size limit ({churn} lines / {files} files; "
+                  "limit is 1500 lines or 30 files). Split the PR or apply the `size/override` label."
+              )
+              if override:
+                  print(f"::warning::{msg} Downgraded to warning by size/override.")
+              else:
+                  print(f"::error::{msg}")
+                  sys.exit(1)
+          elif churn > 800 or files > 20:
+              print(
+                  f"::warning::PR is large ({churn} lines / {files} files; "
+                  "warning threshold is 800 lines or 20 files). Consider splitting."
+              )
+          PY
+
+  docs-drift:
+    name: Docs drift & ADR integrity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check markdown links, ADR numbering, and just recipes
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          errors = []
+
+          md_files = []
+          rs_files = []
+          for root, dirs, fnames in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in (".git", "target")]
+              for fn in fnames:
+                  path = os.path.relpath(os.path.join(root, fn), ".")
+                  if fn.endswith(".md"):
+                      md_files.append(path)
+                  elif fn.endswith(".rs"):
+                      rs_files.append(path)
+
+          # 1. ADR numbering check
+          adr_dir = "docs/adr"
+          adr_numbers = {}
+          if os.path.isdir(adr_dir):
+              for fn in sorted(os.listdir(adr_dir)):
+                  if not fn.endswith(".md"):
+                      continue
+                  m = re.match(r"^(\d{4})-[a-z0-9-]+\.md$", fn)
+                  if not m:
+                      errors.append(f"ADR filename does not match NNNN-kebab-slug.md: {adr_dir}/{fn}")
+                      continue
+                  num = m.group(1)
+                  if num in adr_numbers:
+                      errors.append(f"Duplicate ADR number {num}: {adr_numbers[num]} and {fn}")
+                  adr_numbers[num] = fn
+
+          # 2. Relative markdown links & CLAUDE.md symlink links
+          link_re = re.compile(r"\[[^\]]*\]\(([^)#\s]+)")
+          for f in sorted(md_files):
+              text = open(f, encoding="utf-8").read()
+              for m in link_re.finditer(text):
+                  target = m.group(1)
+                  if target.startswith(("http://", "https://", "mailto:", "file://")):
+                      continue
+                  if os.path.basename(target) == "CLAUDE.md":
+                      errors.append(f"{f}: link points to CLAUDE.md symlink instead of AGENTS.md")
+                  resolved = os.path.normpath(os.path.join(os.path.dirname(f), target))
+                  if not os.path.exists(resolved):
+                      errors.append(f"{f}: broken relative link -> {target}")
+
+          # 3. ADR-NNNN citations across *.md and *.rs (excluding external URLs)
+          adr_cite_re = re.compile(r"\bADR-(\d{4})\b")
+          for f in sorted(md_files + rs_files):
+              for lineno, line in enumerate(open(f, encoding="utf-8"), 1):
+                  if "http://" in line or "https://" in line:
+                      continue
+                  for m in adr_cite_re.finditer(line):
+                      num = m.group(1)
+                      if num not in adr_numbers:
+                          errors.append(f"{f}:{lineno}: dangling citation ADR-{num} (no docs/adr/{num}-*.md)")
+
+          # 4. `just <recipe>` citations in root docs when justfile exists
+          if os.path.isfile("justfile"):
+              recipes = set()
+              for line in open("justfile", encoding="utf-8"):
+                  m = re.match(r"^([a-zA-Z0-9_-]+)\s*(?:[^:=]*):", line)
+                  if m and not line.startswith((" ", "\t", "#")):
+                      recipes.add(m.group(1))
+              just_re = re.compile(r"`just ([a-zA-Z0-9_-]+)`")
+              for f in sorted(p for p in md_files if os.path.dirname(p) == ""):
+                  for lineno, line in enumerate(open(f, encoding="utf-8"), 1):
+                      for m in just_re.finditer(line):
+                          recipe = m.group(1)
+                          if recipe not in recipes:
+                              errors.append(f"{f}:{lineno}: unknown just recipe `just {recipe}`")
+
+          if errors:
+              for e in errors:
+                  print(f"::error::{e}")
+              sys.exit(1)
+          print(f"Docs drift clean ({len(md_files)} markdown files, {len(adr_numbers)} ADRs verified).")
+          PY
+
+  gate-report:
+    name: PR gate report check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check PR body for gate report
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        shell: bash
+        run: |
+          if [ -z "${PR_BODY}" ]; then
+            echo "::warning::PR body is empty. Include a Summary, Test Plan, and ## Gate report."
+          elif ! grep -q "## Gate report" <<< "${PR_BODY}"; then
+            echo "::warning::PR body is missing a '## Gate report' section (see workstream-gates skill)."
+          else
+            echo "Gate report section present."
+          fi
+
+  hygiene-gate:
+    name: Hygiene gate
+    if: always()
+    needs:
+      - pr-title
+      - pr-size
+      - docs-drift
+      - gate-report
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all hygiene checks passed
+        shell: bash
+        run: |
+          results=(
+            "pr-title:${{ needs.pr-title.result }}"
+            "pr-size:${{ needs.pr-size.result }}"
+            "docs-drift:${{ needs.docs-drift.result }}"
+            "gate-report:${{ needs.gate-report.result }}"
+          )
+          failed=0
+          for entry in "${results[@]}"; do
+            job="${entry%%:*}"
+            res="${entry##*:}"
+            echo "$job: $res"
+            if [[ "$res" == "failure" || "$res" == "cancelled" ]]; then
+              failed=1
+            fi
+          done
+          exit "$failed"
