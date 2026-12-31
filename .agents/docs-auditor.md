@@ -78,10 +78,6 @@ someone to weaken the prose to dodge the gate.
 ## What to ignore
 
 - Prose style, wording preferences, heading capitalization.
-- The managed blocks between `<!-- BEGIN BEADS … -->` and `<!-- END BEADS … -->` in
-  `AGENTS.md` (which `CLAUDE.md` links to) — `bd` writes and rewrites these; a hand-edit inside them is
-  overwritten on the next `bd` run, and disagreement with the surrounding prose is not a
-  finding.
 - Docs that are merely thin. Missing depth is not drift; being *wrong* is.
 - Placeholder or template-shaped prose that is still accurate for a freshly generated
   service that hasn't diverged from the template yet.

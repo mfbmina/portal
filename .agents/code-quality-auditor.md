@@ -28,14 +28,14 @@ PR size and docs drift are checked by `central-gate-hygiene` on the pull request
 **There is no comment-budget gate here, and that is deliberate.** The Go sibling template ships one; ADR-0001 records why this one does not — its value came entirely from `go/ast` knowing what a doc comment is, and a line-based scanner cannot reliably tell `///` and `//!` from a free-floating block. So free-floating prose is a **judgement** call for you, with no number behind it. Do not invent a substitute threshold and do not report a line count as if a gate produced it. What you still owe the author:
 
 - **Which** prose to cut: a comment restating the code goes; a non-obvious *why* stays. Default to relocating rather than deleting.
-- **Where** it goes: a **decision** moves to `docs/adr/` (hand it to the `architect` agent), an operational trap moves to `AGENTS.md`, durable knowledge that is neither goes to `bd remember`. The code keeps a one-line pointer either way.
+- **Where** it goes: a **decision** moves to `docs/adr/` (hand it to the `architect` agent), an operational trap moves to `AGENTS.md`, and durable project context lives in the relevant GitHub issue or doc. The code keeps a one-line pointer either way.
 - The inverse: a genuinely non-obvious choice with **no** comment, where one line would save the next reader. The optimistic-concurrency comment in `resource/mod.rs` — that the repository is called with the version the service *read*, not the bumped one — is the shape worth keeping.
 
 ### Splitting a large change
 
 When a change is large, the finding is not "this is big" — it is **where the seam is**:
 
-- Check the tracker first: `bd ready`, `bd list --all`, `bd show <id>`. If the slices exist there, the slices are the split; a decomposition that was already done and then ignored is the common case.
+- Check the tracker first: `gh project item-list` and `gh issue view <n>`. If the slices exist there, the slices are the split; a decomposition that was already done and then ignored is the common case.
 - Otherwise propose stacked PRs along the dependency direction the architecture already fixes: migration SQL, then port trait + domain service in `portal-core`, then the adapter in `portal-adapters`, then `openapi.yml` + handler. Name which files land in which.
 
 ### Docs drift
@@ -52,7 +52,7 @@ The central check sees backticked repo paths, `just <recipe>` citations, relativ
 - **Naming.** A name that describes the mechanism rather than the intent; an abbreviation where the crate spells things out; a `bool` parameter whose call site reads `foo(id, true)` — prefer an enum or two methods. Check names against `https://rust-lang.github.io/api-guidelines/`, or the `rust-code-style` skill, rather than against taste.
 - **Dead flexibility.** A config field, a parameter, or an enum variant nothing exercises. `grep` for the readers before accepting one. A new `SERVICE_`-prefixed env var with no reader is this, not configuration.
 - **Test quality.** A unit test asserting the fake's internals rather than the behaviour; an assertion that cannot fail; a hand-written fake so clever it needs its own test. A test whose only assertion is `is_ok()` on a function that returns a value is asserting almost nothing — the `Error::Conflict` path is exactly the case worth an explicit assertion. Ask whether the fake could return the wrong thing and still pass.
-- **`TODO` / `FIXME` in the source.** Deferred work is a tracker issue, not a comment (ADR-0001 § Consequences). The finding is "this should be `bd create`", not "add a ticket link".
+- **`TODO` / `FIXME` in the source.** Deferred work is a tracker issue, not a comment (ADR-0001 § Consequences). The finding is "this should be a GitHub issue", not "add a ticket link".
 
 ## What NOT to report
 

@@ -58,7 +58,7 @@ When applicable, include the ticket identifier in the description:
 
 ```
 feat/issue-123-add-user-auth
-fix/bd-456-fix-login-timeout
+fix/issue-456-fix-login-timeout
 ```
 
 ## Examples

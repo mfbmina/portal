@@ -23,7 +23,7 @@ when_to_use:
 **Red — write the failing test.**
 
 - The smallest test that captures the next increment of behaviour — one acceptance criterion of
-  the bead at a time.
+  the task at a time.
 - It must fail **for the right reason**: an assertion, not a compile error. If it fails only because
   the code does not compile, add the minimal signature (a `todo!()` body) and run again.
 - Run **only that test**: `cargo test <test_name>`. Read the failure message; it is your map. If it
@@ -114,7 +114,7 @@ cases exist (empty, one, many, unicode, error) and you cannot write a new test t
 ## 7. Forbidden anti-patterns
 
 - Writing the tests **after** the code "to cover it".
-- `#[ignore]` as "I'll fix it later": file a bead and delete the test, or leave it red and stop.
+- `#[ignore]` as "I'll fix it later": file a GitHub Project task and delete the test, or leave it red and stop.
 - Mocking everything. Prefer a simple fake.
 - Sleeping in tests.
 - A test that validates the implementation instead of observable behaviour.

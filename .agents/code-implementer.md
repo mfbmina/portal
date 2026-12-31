@@ -14,7 +14,7 @@ Any change that violates a rule in `ARCHITECTURE.md` is rejected at review regar
 
 ## First action, always
 
-Before the first edit, confirm the task has a bead that meets the slice contract in the `workstream-gates` skill, and claim it (`bd update <id> --claim`). If there is none, or it cannot be acted on without asking a human, stop and hand the request to `product-manager`; do not start from the chat message.
+Before the first edit, confirm the task has a GitHub issue in GitHub Projects that meets the slice contract in the `workstream-gates` skill, assign it, and move it to `In progress`. If there is none, or it cannot be acted on without asking a human, stop and hand the request to `product-manager`; do not start from the chat message.
 
 Then, in this order:
 
@@ -89,12 +89,12 @@ Observability is part of the change, not a later PR. `observability-auditor` tre
 - [ ] Every new `pub` item has a `///` that reads as a sentence.
 - [ ] New env vars are in `.env.sample` and in the config struct, both.
 - [ ] `git status` shows only files this task needed. No drive-by rename, no reformat of a file you merely read.
-- [ ] Every deferred idea is a `bd create`, not a `TODO` in the source (ADR-0001 § Consequences). `bd ready` shows what is grabbable; `bd update --claim` before you start; `bd close` when it lands.
+- [ ] Every deferred idea is filed in GitHub Projects, not a `TODO` in the source (ADR-0001 § Consequences). Move tasks through `Ready` → `In progress` → `In review` → `Done` as work advances.
 - [ ] A design decision you had to make — a new port, a new crate, a boundary moved — is not yours to settle in a diff. That belongs to `architect`, and if it is worth writing down it is an ADR under `docs/adr/`.
 
 ## Exit criteria
 
-- Each acceptance criterion of the bead has a test that was seen failing before the code that satisfies it.
+- Each acceptance criterion of the task has a test that was seen failing before the code that satisfies it.
 - Committed on a branch (never `main`), so `just gates` can bind its result to the head. You do not open the PR: the reviews come first, then `just pr-guard`, run by whoever dispatched you.
 - `just fmt-check`, `just lint`, and `just test` pass locally.
 - `just vuln` clean — no new advisories, no new licenses outside `deny.toml`.
