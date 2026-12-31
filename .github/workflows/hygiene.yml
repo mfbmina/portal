@@ -14,11 +14,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  pr-title:
-    name: Conventional PR title
+  hygiene-gate:
+    name: Hygiene gate
     runs-on: ubuntu-latest
     steps:
-      - name: Validate PR title
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Conventional PR title
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
         shell: bash
@@ -47,14 +51,7 @@ jobs:
           print(f"PR title valid: {title}")
           PY
 
-  pr-size:
-    name: PR size budget
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Check PR churn and file count
+      - name: PR size budget
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -101,12 +98,7 @@ jobs:
               )
           PY
 
-  docs-drift:
-    name: Docs drift & ADR integrity
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Check markdown links, ADR numbering, and just recipes
+      - name: Docs drift & ADR integrity
         shell: bash
         run: |
           python3 - <<'PY'
@@ -125,7 +117,6 @@ jobs:
                   elif fn.endswith(".rs"):
                       rs_files.append(path)
 
-          # 1. ADR numbering check
           adr_dir = "docs/adr"
           adr_numbers = {}
           if os.path.isdir(adr_dir):
@@ -141,7 +132,6 @@ jobs:
                       errors.append(f"Duplicate ADR number {num}: {adr_numbers[num]} and {fn}")
                   adr_numbers[num] = fn
 
-          # 2. Relative markdown links & CLAUDE.md symlink links
           link_re = re.compile(r"\[[^\]]*\]\(([^)#\s]+)")
           for f in sorted(md_files):
               text = open(f, encoding="utf-8").read()
@@ -155,7 +145,6 @@ jobs:
                   if not os.path.exists(resolved):
                       errors.append(f"{f}: broken relative link -> {target}")
 
-          # 3. ADR-NNNN citations across *.md and *.rs (excluding external URLs)
           adr_cite_re = re.compile(r"\bADR-(\d{4})\b")
           for f in sorted(md_files + rs_files):
               for lineno, line in enumerate(open(f, encoding="utf-8"), 1):
@@ -166,7 +155,6 @@ jobs:
                       if num not in adr_numbers:
                           errors.append(f"{f}:{lineno}: dangling citation ADR-{num} (no docs/adr/{num}-*.md)")
 
-          # 4. `just <recipe>` citations in root docs when justfile exists
           if os.path.isfile("justfile"):
               recipes = set()
               for line in open("justfile", encoding="utf-8"):
@@ -188,11 +176,7 @@ jobs:
           print(f"Docs drift clean ({len(md_files)} markdown files, {len(adr_numbers)} ADRs verified).")
           PY
 
-  gate-report:
-    name: PR gate report check
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check PR body for gate report
+      - name: PR gate report check
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
         shell: bash
@@ -204,33 +188,3 @@ jobs:
           else
             echo "Gate report section present."
           fi
-
-  hygiene-gate:
-    name: Hygiene gate
-    if: always()
-    needs:
-      - pr-title
-      - pr-size
-      - docs-drift
-      - gate-report
-    runs-on: ubuntu-latest
-    steps:
-      - name: Verify all hygiene checks passed
-        shell: bash
-        run: |
-          results=(
-            "pr-title:${{ needs.pr-title.result }}"
-            "pr-size:${{ needs.pr-size.result }}"
-            "docs-drift:${{ needs.docs-drift.result }}"
-            "gate-report:${{ needs.gate-report.result }}"
-          )
-          failed=0
-          for entry in "${results[@]}"; do
-            job="${entry%%:*}"
-            res="${entry##*:}"
-            echo "$job: $res"
-            if [[ "$res" == "failure" || "$res" == "cancelled" ]]; then
-              failed=1
-            fi
-          done
-          exit "$failed"
