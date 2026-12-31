@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -18,69 +18,38 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  workspace-check:
-    name: Detect Rust workspace
+  lint:
+    name: Lint (fmt & clippy)
     runs-on: ubuntu-latest
-    outputs:
-      has_cargo: ${{ steps.check.outputs.has_cargo }}
-      has_deny: ${{ steps.check.outputs.has_deny }}
     steps:
       - uses: actions/checkout@v4
-      - id: check
-        shell: bash
-        run: |
-          if [ -f Cargo.toml ]; then
-            echo "has_cargo=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_cargo=false" >> "$GITHUB_OUTPUT"
-          fi
-          if [ -f deny.toml ]; then
-            echo "has_deny=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_deny=false" >> "$GITHUB_OUTPUT"
-          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-  secrets:
-    name: Secret scan
+  security:
+    name: Security (secrets & cargo-deny)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Run gitleaks
+      - name: Secret scan (gitleaks)
         uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  fmt:
-    name: Format
-    needs: workspace-check
-    if: needs.workspace-check.outputs.has_cargo == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Advisories & licenses (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          components: rustfmt
-      - run: cargo fmt --all --check
-
-  clippy:
-    name: Clippy
-    needs: workspace-check
-    if: needs.workspace-check.outputs.has_cargo == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+          command: check
 
   unit-tests-coverage:
     name: Unit tests & coverage (80% total / 80% diff)
-    needs: workspace-check
-    if: needs.workspace-check.outputs.has_cargo == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -144,8 +113,6 @@ jobs:
 
   integration-tests:
     name: Integration tests (Postgres & Valkey)
-    needs: workspace-check
-    if: needs.workspace-check.outputs.has_cargo == 'true'
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -191,21 +158,8 @@ jobs:
             fi
           fi
 
-  cargo-deny:
-    name: Advisories & licenses (cargo-deny)
-    needs: workspace-check
-    if: needs.workspace-check.outputs.has_cargo == 'true' && needs.workspace-check.outputs.has_deny == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check
-
   release-build:
     name: Release build
-    needs: workspace-check
-    if: needs.workspace-check.outputs.has_cargo == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -217,13 +171,10 @@ jobs:
     name: CI gate
     if: always()
     needs:
-      - workspace-check
-      - secrets
-      - fmt
-      - clippy
+      - lint
+      - security
       - unit-tests-coverage
       - integration-tests
-      - cargo-deny
       - release-build
     runs-on: ubuntu-latest
     steps:
@@ -231,13 +182,10 @@ jobs:
         shell: bash
         run: |
           results=(
-            "workspace-check:${{ needs.workspace-check.result }}"
-            "secrets:${{ needs.secrets.result }}"
-            "fmt:${{ needs.fmt.result }}"
-            "clippy:${{ needs.clippy.result }}"
+            "lint:${{ needs.lint.result }}"
+            "security:${{ needs.security.result }}"
             "unit-tests-coverage:${{ needs.unit-tests-coverage.result }}"
             "integration-tests:${{ needs.integration-tests.result }}"
-            "cargo-deny:${{ needs.cargo-deny.result }}"
             "release-build:${{ needs.release-build.result }}"
           )
           failed=0
