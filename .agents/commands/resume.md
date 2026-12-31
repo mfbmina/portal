@@ -1,6 +1,6 @@
 ---
 description: Resume a workstream — run the session-start sweep and act on the first non-empty case. Thin pointer; the routine lives in the workstream-gates skill.
-argument-hint: <epic or bead id — optional; defaults to your in-flight work>
+argument-hint: <epic or issue number — optional; defaults to your in-flight work>
 ---
 
 Workstream: $ARGUMENTS

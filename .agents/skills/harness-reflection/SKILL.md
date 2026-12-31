@@ -30,14 +30,14 @@ A lesson is recorded only when a concrete incident backs it:
 - a stop condition that fired, and what unblocked it.
 
 Speculation, preferences and "we should always…" with no incident are not lessons. One occurrence
-is a **candidate**; the same root cause in **two or more** cited occurrences (two beads or PRs)
+is a **candidate**; the same root cause in **two or more** cited occurrences (two tasks or PRs)
 becomes a **write-back proposal**: the occurrences, the smallest diff that would have prevented
 it, and the file where the rule will be read at the moment it matters. "0 recurring classes" is a
 valid and useful outcome.
 
 ## 2. The Lessons section
 
-Appended to the delivery note (the PR body or the bead's close notes):
+Appended to the delivery note (the PR body or the issue's close comment):
 
 ```
 **Lessons**:
@@ -45,7 +45,7 @@ Appended to the delivery note (the PR body or the bead's close notes):
 ```
 
 "No new lesson with an incident in this delivery" is valid. Writing it is how the next reader knows
-the pass ran rather than was skipped. A stop or a BLOCK is written **now**, on the bead, in three
+the pass ran rather than was skipped. A stop or a BLOCK is written **now**, on the issue, in three
 lines — what broke, why the gate did not catch it, what changed — not at delivery, by when it is a
 memory.
 
@@ -53,7 +53,7 @@ memory.
 
 1. The slice's own gates: `gh pr checks`, red jobs and their annotations, reviewer findings and how
    they were resolved.
-2. Tracker and tooling interactions: a 4xx with no obvious reason, a `bd` command that needed a
+2. Tracker and tooling interactions: a 4xx with no obvious reason, a `gh` command that needed a
    workaround.
 3. The environment: credentials, Postgres TLS in CI, anything that only failed in CI.
 4. The loop: which stop fired; a route that had to be reversed (a probe would have caught it).
@@ -64,7 +64,7 @@ memory.
 Never a commit riding on a slice's branch.
 
 1. **Batch** the adopted lessons since the last write-back.
-2. **Branch** `docs/<bead-id>-harness-lessons` (or a `chore` branch) off `origin/main`.
+2. **Branch** `docs/issue-<n>-harness-lessons` (or a `chore` branch) off `origin/main`.
 3. **Authorization first.** Every file in the write-back is a harness file, so the human authorizes
    the edit in the session before it is made (AGENTS.md § Harness files need a human's explicit
    authorization); a lesson never authorizes itself.
@@ -73,7 +73,7 @@ Never a commit riding on a slice's branch.
 5. **Review** by `code-reviewer`, who asks of every new rule: *which incident?* and *does it
    generalise, or is it a one-off for a runbook?* A rule that cannot name its incident does not merge.
 6. **Merge** is a guardrail change (AGENTS.md § Doubt and escalation, row G): the agent opens the
-   PR, a human merges it. Then note on the bead: `harness lesson adopted: <one line> (PR #<n>)`.
+   PR, a human merges it. Then note on the issue: `harness lesson adopted: <one line> (PR #<n>)`.
 
 A lesson that contradicts an ADR is a **new decision**, not a write-back: hand it to `architect`.
 `session-learnings-curator` runs this pass at session level.

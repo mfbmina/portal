@@ -33,7 +33,7 @@ A design that re-litigates something this repo has already recorded is worse tha
 
 Most changes do not. Write one only when the decision is **durable** (it constrains what comes after it), **non-obvious** (a competent contributor could reasonably choose otherwise), and **not already recorded**. Refine an existing ADR with an `### Amendment (<ticket>) — …` section rather than adding a near-duplicate.
 
-Everything else goes in the design brief. Durable knowledge that is not a decision goes to `bd remember`; deferred work goes to `bd create`, not a `TODO` in the source (ADR-0001 § Consequences).
+Everything else goes in the design brief. Durable operational knowledge goes to `AGENTS.md`; deferred work goes to a GitHub Project task, not a `TODO` in the source (ADR-0001 § Consequences).
 
 ## ADR format — the local one
 
