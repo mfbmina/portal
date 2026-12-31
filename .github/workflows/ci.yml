@@ -1,0 +1,252 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  workspace-check:
+    name: Detect Rust workspace
+    runs-on: ubuntu-latest
+    outputs:
+      has_cargo: ${{ steps.check.outputs.has_cargo }}
+      has_deny: ${{ steps.check.outputs.has_deny }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        shell: bash
+        run: |
+          if [ -f Cargo.toml ]; then
+            echo "has_cargo=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_cargo=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f deny.toml ]; then
+            echo "has_deny=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_deny=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Run gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  fmt:
+    name: Format
+    needs: workspace-check
+    if: needs.workspace-check.outputs.has_cargo == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  clippy:
+    name: Clippy
+    needs: workspace-check
+    if: needs.workspace-check.outputs.has_cargo == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  unit-tests-coverage:
+    name: Unit tests & coverage (80% total / 80% diff)
+    needs: workspace-check
+    if: needs.workspace-check.outputs.has_cargo == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Run unit tests with coverage
+        run: cargo llvm-cov --workspace --lib --bins --lcov --output-path lcov.info
+
+      - name: Run doc tests
+        run: cargo test --workspace --doc
+
+      - name: Check total line coverage (>= 80%)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import sys
+          found = 0
+          hit = 0
+          with open("lcov.info", encoding="utf-8") as f:
+              for line in f:
+                  if line.startswith("LF:"):
+                      found += int(line.split(":", 1)[1])
+                  elif line.startswith("LH:"):
+                      hit += int(line.split(":", 1)[1])
+          if found == 0:
+              print("No instrumented lines found in lcov.info.")
+              sys.exit(0)
+          pct = (hit / found) * 100.0
+          print(f"Total line coverage: {hit}/{found} ({pct:.2f}%)")
+          if pct < 80.0:
+              print("::error::Total line coverage is below the 80% threshold.")
+              sys.exit(1)
+          PY
+
+      - name: Check diff line coverage (>= 80%)
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          python3 -m pip install --quiet diff-cover
+          git fetch origin "${{ github.base_ref }}" --depth=1
+          diff-cover lcov.info \
+            --compare-branch="origin/${{ github.base_ref }}" \
+            --fail-under=80 \
+            --json-report=diffcover.json
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-coverage
+          path: |
+            lcov.info
+            diffcover.json
+          if-no-files-found: ignore
+
+  integration-tests:
+    name: Integration tests (Postgres & Valkey)
+    needs: workspace-check
+    if: needs.workspace-check.outputs.has_cargo == 'true'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: portal
+          POSTGRES_PASSWORD: portal_test_password
+          POSTGRES_DB: portal_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      valkey:
+        image: valkey/valkey:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://portal:portal_test_password@127.0.0.1:5432/portal_test?sslmode=disable
+      SERVICE_DB__URL: postgres://portal:portal_test_password@127.0.0.1:5432/portal_test?sslmode=disable
+      DATABASE_OWNER_URL: postgres://portal:portal_test_password@127.0.0.1:5432/portal_test?sslmode=disable
+      VALKEY_URL: redis://127.0.0.1:6379
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run integration tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --tests --locked | tee integration.log
+          if find crates -type d -name tests -maxdepth 3 2>/dev/null | grep -q .; then
+            if ! grep -Eq '^running [1-9]' integration.log; then
+              echo "::error::Integration test directories exist, but 0 integration tests executed (possible silent skip)."
+              exit 1
+            fi
+          fi
+
+  cargo-deny:
+    name: Advisories & licenses (cargo-deny)
+    needs: workspace-check
+    if: needs.workspace-check.outputs.has_cargo == 'true' && needs.workspace-check.outputs.has_deny == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+  release-build:
+    name: Release build
+    needs: workspace-check
+    if: needs.workspace-check.outputs.has_cargo == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --workspace --release
+
+  ci-gate:
+    name: CI gate
+    if: always()
+    needs:
+      - workspace-check
+      - secrets
+      - fmt
+      - clippy
+      - unit-tests-coverage
+      - integration-tests
+      - cargo-deny
+      - release-build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all required checks passed
+        shell: bash
+        run: |
+          results=(
+            "workspace-check:${{ needs.workspace-check.result }}"
+            "secrets:${{ needs.secrets.result }}"
+            "fmt:${{ needs.fmt.result }}"
+            "clippy:${{ needs.clippy.result }}"
+            "unit-tests-coverage:${{ needs.unit-tests-coverage.result }}"
+            "integration-tests:${{ needs.integration-tests.result }}"
+            "cargo-deny:${{ needs.cargo-deny.result }}"
+            "release-build:${{ needs.release-build.result }}"
+          )
+          failed=0
+          for entry in "${results[@]}"; do
+            job="${entry%%:*}"
+            res="${entry##*:}"
+            echo "$job: $res"
+            if [[ "$res" == "failure" || "$res" == "cancelled" ]]; then
+              failed=1
+            fi
+          done
+          exit "$failed"
