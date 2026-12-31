@@ -5,8 +5,7 @@
 The schema has to be current before the first request is served, and there are only two
 places that can be true: a step outside the process, or the process itself. This service
 puts it in the process. `run()` calls `run_migrations(&pool)` at step 4 of the composition
-root, before the listener binds at step 7, and `refinery::embed_migrations!("migrations")`
-compiles the SQL under `crates/portal-adapters/migrations/` into the binary.
+root, before the listener binds at step 7, and `refinery::embed_migrations!("migrations")` compiles the SQL migrations into the binary.
 
 The deciding constraint is the production image. It is distroless: no shell, no
 `refinery` CLI, and no copy of the `.sql` files on disk. A migration step that runs
@@ -18,9 +17,8 @@ binary that knows which schema it expects is the artifact that should apply it.
 The second half of the decision is not a preference. `refinery` is forward-only: it has no
 revert, no down operation, and no notion of a paired down file. There is nothing to
 configure and nothing to opt into. So this service's rollback strategy for the *schema* is
-roll-forward — a bad migration is undone by writing the next one — and the recipe set says
-so: there is a `just migrate-create` that scaffolds the next `V<n>__<slug>.sql`, and
-deliberately no down counterpart.
+roll-forward — a bad migration is undone by writing the next one — and the recipe set
+scaffolds the next `V<n>__<slug>.sql` with deliberately no down counterpart.
 
 ## Considered options
 
@@ -81,8 +79,8 @@ deliberately no down counterpart.
 - **Migrations must be backward-compatible with the previous binary**, because the binary
   is what can be rolled back. Drop a column in the release *after* the one that stopped
   reading it; the two-step is the price of a one-way schema.
-- `just migrate-up` stays, and now means only "apply pending migrations to a database no
-  binary is driving" — a local stack, a scratch database, an integration run. It shells out
+- When persistence is enabled, a `migrate-up` recipe applies pending migrations to a database
+  no binary is driving — a local stack, a scratch database, an integration run. It shells out
   to the external `refinery` CLI, which developers install and production does not have.
 
 **Accepted ceiling**: this decision is calibrated for a service whose schema is one table

@@ -4,23 +4,18 @@
 //! through a port trait implemented in `portal-adapters`.
 
 pub mod ports;
-pub mod resource;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
 use thiserror::Error;
 
-/// Domain-level errors returned by core services and repository ports.
+/// Domain-level errors returned by core services and ports.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum Error {
-    /// The requested aggregate does not exist.
+    /// The requested route or target does not exist.
     #[error("resource not found")]
     NotFound,
-
-    /// An optimistic-concurrency write failed because the stored version changed.
-    #[error("version conflict")]
-    Conflict,
 
     /// Domain validation rejected the caller's input.
     #[error("validation error: {0}")]

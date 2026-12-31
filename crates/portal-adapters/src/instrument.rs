@@ -1,6 +1,6 @@
 //! Shared outbound-call verdict classification for driven adapters.
 //!
-//! Ensures normal misses (`NotFound`, `Conflict`, cache miss) record `expected`
+//! Ensures normal misses (`NotFound`, `Validation`) record `expected`
 //! rather than `failed`, keeping error-rate alerts accurate.
 
 /// Classification of how an outbound adapter call finished.
@@ -8,7 +8,7 @@
 pub enum Outcome {
     /// The call succeeded and returned a normal result.
     Succeeded,
-    /// The call returned an expected non-error condition (e.g. not-found, conflict, cache miss).
+    /// The call returned an expected non-error condition (e.g. not-found, validation miss).
     Expected,
     /// The call failed with an infrastructure error and optional bounded driver code.
     Failed(Option<&'static str>),
@@ -29,9 +29,7 @@ impl Outcome {
     #[must_use]
     pub fn from_core_error(err: &portal_core::Error) -> Self {
         match err {
-            portal_core::Error::NotFound
-            | portal_core::Error::Conflict
-            | portal_core::Error::Validation(_) => Self::Expected,
+            portal_core::Error::NotFound | portal_core::Error::Validation(_) => Self::Expected,
             portal_core::Error::Infrastructure(_) => Self::Failed(None),
         }
     }
@@ -42,13 +40,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn not_found_and_conflict_classify_as_expected_not_failed() {
+    fn not_found_and_validation_classify_as_expected_not_failed() {
         assert_eq!(
             Outcome::from_core_error(&portal_core::Error::NotFound),
             Outcome::Expected
         );
         assert_eq!(
-            Outcome::from_core_error(&portal_core::Error::Conflict),
+            Outcome::from_core_error(&portal_core::Error::Validation("bad".into())),
             Outcome::Expected
         );
         assert_eq!(Outcome::Expected.as_str(), "expected");

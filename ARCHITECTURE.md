@@ -43,7 +43,7 @@ The core and adapters crates are always generated. The binaries are optional, so
 | false | true | core, adapters, runtime, worker; the worker wires no cache |
 | false | false | core and adapters only: a valid library-only workspace, with no runtime crate, no Dockerfile and no `local/` |
 
-Everything a document says about a binary or the runtime crate holds only in the shapes that contain it. The Valkey adapter, its pool, its tests and the compose `valkey` service exist in every shape, because the core `Cache` port is mandatory; only the api wires it, so the cache settings follow the api.
+Everything a document says about a binary or the runtime crate holds only in the shapes that contain it. While `portal` operates DB-less ([ADR-0004](docs/adr/0004-dbless-declarative-yaml-gateway.md)), PostgreSQL and Valkey adapters are omitted from the workspace.
 
 ## The Core Crate
 
@@ -71,7 +71,7 @@ Any other type of dependency must be injected via a new port trait.
 
 The core crate must organize its domain types by domain concept, not by technical kind.
 
-Each domain concept gets its own submodule. Example: `resource/`.
+Each domain concept gets its own submodule (for example, a gateway routing submodule).
 
 Each submodule must contain:
 
@@ -83,7 +83,7 @@ A port that many domain concepts share, for example a `Clock` trait, does not be
 
 A crate-wide type, for example the crate's `Error` enum, also stays at the crate root.
 
-The core crate exposes its canonical port fakes (`FixedClock`, `InMemoryCache`) behind a `testing` feature. Other crates enable it in their dev-dependencies, so the fakes are written once and never copied into a second test module.
+The core crate exposes its canonical port fakes (such as `FixedClock`) behind a `testing` feature. Other crates enable it in their dev-dependencies, so the fakes are written once and never copied into a second test module.
 
 ## The Adapters Crate
 
@@ -93,13 +93,9 @@ The adapters crate must depend only on the core crate. Do not add a dependency f
 
 Use the adapters crate for:
 
-- A repository implementation for Postgres. Use `tokio-postgres` and `deadpool-postgres` for this.
+- Driven infrastructure adapters (for example YAML manifest loaders, HTTP client forwarders, or a repository implementation when persistence is used).
 - A real clock implementation.
-- The read-through cache implementation, when the service has an api. It uses Valkey.
-- Database migrations. Use `refinery` for migrations. Store each migration as one versioned SQL file.
-- Building the connection pools.
-
-**The adapters crate builds the pools, and a binary never names a driver type.** `postgres::connect` builds the Postgres pool from the platform-issued connection string, configures its TLS, and runs the migrations. `postgres::ping` pings that pool, and `postgres::readiness_check(pool)` wraps it in the closure `Readiness::probe` takes, so each binary's probe is one line. `cache_pool` builds the Valkey pool. A binary's `boot()` makes one call per dependency and holds an opaque `Pool`. A binary that built its own pool would need `deadpool-postgres`, `rustls` or `deadpool-redis` as a direct dependency, and those are exactly the driver details this crate exists to hold. The adapters crate still reads no environment: the binary loads the configuration and passes the URL and the pool size in.
+- Connection/client pools built in `portal-adapters` (never in a binary crate). The adapters crate still reads no environment: the binary loads the configuration and passes settings in.
 
 Every pool has an explicit checkout timeout, one constant shared by all of them. See Health Checks.
 
@@ -164,11 +160,9 @@ Every binary crate must expose 2 endpoints, even a worker with no other public A
 - `/healthz`: this endpoint reports if the process is alive. It checks no dependency at all. A liveness probe that consults the database restarts every pod in the deployment the moment the database blinks.
 - `/readyz`: this endpoint reports if the process is ready for traffic. This endpoint must check every driven dependency the process cannot serve without, for example the database connection.
 
-### The cache is deliberately not probed
+### DB-less readiness and dependencies you degrade around
 
-A dependency the process can **degrade around** must stay out of `/readyz`. A read-through cache that falls back to the repository is the standard example, and it is the api's Valkey: the api builds the cache pool, and `ResourceService::find_resource` reads through it, so `GET /resources/{id}` serves from the cache on a hit. On a miss, or on any cache error, it falls back to Postgres and swallows the cache error. The service therefore answers every request it serves with Valkey unreachable, and probing it would pull the whole fleet out of rotation for a blip the design was built to survive. A cache that is slow rather than down costs latency, and the cache pool's checkout timeout bounds even that.
-
-Adding the cache to `/readyz` is the obvious next move for a reader who sees an adapter with no probe, which is why the reasoning is written here and pointed at from the closure in the api's `lib.rs`. Security and operations review still treat the cache as a real dependency: what is stored under which key, for how long, and what a poisoned entry does. It stays out of readiness only. A dependency the process cannot serve without does join the closure, in the same commit that adds it.
+A dependency the process can **degrade around**—or an individual upstream backend behind an API gateway ([ADR-0004](docs/adr/0004-dbless-declarative-yaml-gateway.md))—must stay out of `/readyz`, so one unhealthy backend does not pull the entire gateway out of rotation. In DB-less mode, `/readyz` reports gateway configuration readiness only. A future dependency the process cannot serve without joins the readiness closure in `lib.rs`.
 
 ### The response body
 
@@ -351,7 +345,7 @@ Use a hand-written fake for a port in a unit test. Do not use a mocking framewor
 
 Write an integration test in a separate `tests/` directory. Put an integration test that needs a real database in the adapters crate. A binary crate may also have its own `tests/` directory.
 
-Central CI runs the unit tests with coverage, and separately runs `cargo test --workspace --tests` against a native Postgres, with `DATABASE_URL`, `SERVICE_DB__URL` and `DATABASE_OWNER_URL` exported, and a native Valkey, with `VALKEY_URL`. The integration tests therefore run on every pull request, and a test that guards a migration or a lock guards the pipeline. Anything that needs a service the central job cannot start must be `#[ignore]`d with a reason, and gets a local recipe. Nothing needs one today.
+Central CI runs unit tests with coverage and `cargo test --workspace --tests --locked` on every pull request. Anything that needs an external service CI does not start must be `#[ignore]`d with a reason and get a local recipe. Nothing needs one today.
 
 A helper that builds a router calls `portal_runtime::testing::keep_callsites_live` first, because `tracing` caches callsite interest from the first subscriber installed and a router driven with none disables those callsites for every later test in the process.
 
