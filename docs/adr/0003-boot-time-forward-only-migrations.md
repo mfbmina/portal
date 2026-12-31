@@ -1,5 +1,7 @@
 # Apply migrations at boot from embedded SQL, and give up rollback to do it
 
+**Status:** Superseded while `portal` runs DB-less — see [ADR-0004](0004-dbless-declarative-yaml-gateway.md). Remains the contract if a future control-plane crate reintroduces PostgreSQL persistence.
+
 The schema has to be current before the first request is served, and there are only two
 places that can be true: a step outside the process, or the process itself. This service
 puts it in the process. `run()` calls `run_migrations(&pool)` at step 4 of the composition

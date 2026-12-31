@@ -1,7 +1,5 @@
 //! Shared environment-only configuration sections (`SERVICE_*`).
 
-use std::fmt;
-
 use config::{Config, ConfigBuilder, ConfigError, Environment, builder::DefaultState};
 use serde::Deserialize;
 
@@ -14,24 +12,6 @@ pub struct HttpConfig {
     pub port: u16,
 }
 
-/// Database connection configuration shared by every binary.
-#[derive(Clone, Deserialize, PartialEq, Eq)]
-pub struct DbConfig {
-    /// PostgreSQL connection URL (redacted in `Debug`).
-    pub url: String,
-    /// Maximum connections in the pool.
-    pub max_connections: usize,
-}
-
-impl fmt::Debug for DbConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DbConfig")
-            .field("url", &"<redacted>")
-            .field("max_connections", &self.max_connections)
-            .finish()
-    }
-}
-
 /// Shared runtime configuration flattened into every binary's config struct.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct RuntimeConfig {
@@ -41,8 +21,6 @@ pub struct RuntimeConfig {
     pub env: String,
     /// HTTP listener settings.
     pub http: HttpConfig,
-    /// Primary Postgres settings.
-    pub db: DbConfig,
 }
 
 impl RuntimeConfig {
@@ -59,12 +37,7 @@ impl RuntimeConfig {
             .set_default("name", service_name)?
             .set_default("env", "local")?
             .set_default("http.host", "0.0.0.0")?
-            .set_default("http.port", 8000_i64)?
-            .set_default(
-                "db.url",
-                "postgres://portal:portal@127.0.0.1:5432/portal?sslmode=disable",
-            )?
-            .set_default("db.max_connections", 16_i64)
+            .set_default("http.port", 8000_i64)
     }
 
     /// Layers `SERVICE_`-prefixed environment variables (`__` nesting) over
@@ -107,7 +80,6 @@ mod tests {
         assert_eq!(cfg.env, "local");
         assert_eq!(cfg.http.host, "0.0.0.0");
         assert_eq!(cfg.http.port, 8000);
-        assert_eq!(cfg.db.max_connections, 16);
     }
 
     #[test]
@@ -117,16 +89,5 @@ mod tests {
                 .unwrap();
         let port: i64 = built.get("http.port").unwrap();
         assert_eq!(port, 9090);
-    }
-
-    #[test]
-    fn db_config_debug_redacts_connection_url() {
-        let db = DbConfig {
-            url: "postgres://user:super_secret_pw@db.internal:5432/portal".into(),
-            max_connections: 8,
-        };
-        let rendered = format!("{db:?}");
-        assert!(!rendered.contains("super_secret_pw"));
-        assert!(rendered.contains("<redacted>"));
     }
 }
