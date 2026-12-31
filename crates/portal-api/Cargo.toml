@@ -1,0 +1,32 @@
+[package]
+name = "portal-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum.workspace = true
+time.workspace = true
+config.workspace = true
+http.workspace = true
+portal-adapters = { path = "../portal-adapters" }
+portal-core = { path = "../portal-core" }
+portal-runtime = { path = "../portal-runtime" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+http-body-util.workspace = true
+portal-core = { path = "../portal-core", features = ["testing"] }
+portal-runtime = { path = "../portal-runtime", features = ["testing"] }
+tower.workspace = true
+
+[lints]
+workspace = true
