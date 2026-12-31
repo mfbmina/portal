@@ -3,6 +3,7 @@
 //! This crate has no I/O dependencies. Every external capability arrives
 //! through a port trait implemented in `portal-adapters`.
 
+pub mod gateway;
 pub mod ports;
 
 #[cfg(any(test, feature = "testing"))]

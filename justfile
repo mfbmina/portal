@@ -39,6 +39,10 @@ up:
 down:
     docker compose down
 
+# Clean Cargo build artifacts
+clean:
+    cargo clean
+
 # Symlink CLAUDE.md to AGENTS.md so tool-specific entrypoints stay in sync
 link-agents:
     ln -sf AGENTS.md CLAUDE.md
