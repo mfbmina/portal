@@ -1354,23 +1354,18 @@ dependencies = [
 name = "portal-api"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "axum 0.8.9",
  "config",
  "http",
  "http-body-util",
- "portal-adapters",
- "portal-core",
  "portal-runtime",
  "serde",
  "serde_json",
  "thiserror 2.0.28",
- "time",
  "tokio",
  "tower 0.5.3",
  "tower-http",
  "tracing",
- "uuid",
 ]
 
 [[package]]
