@@ -4,6 +4,7 @@
 
 pub mod clock;
 pub mod instrument;
+pub mod yaml_routes;
 
 use thiserror::Error;
 
