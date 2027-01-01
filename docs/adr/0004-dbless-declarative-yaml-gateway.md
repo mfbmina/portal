@@ -36,7 +36,7 @@ through a driven port in `portal-adapters` and validated fail-fast at boot.
 - `/readyz` continues to run off the request path in `portal-runtime` over a closure supplied by
   `portal-api::boot()`, reporting gateway readiness without probing individual upstream services
   (so one unhealthy backend cannot pull the entire gateway out of rotation).
-- A dedicated rules reference document (planned under docs/rules.md in Epic #5) will serve as the
+- A dedicated rules reference document ([docs/rules.md](../rules.md)) serves as the
   canonical user-facing contract for the YAML routing schema and must be updated in the same PR
   whenever rule semantics change.
 
