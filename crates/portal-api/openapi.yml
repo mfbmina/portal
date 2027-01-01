@@ -27,8 +27,10 @@ components:
         error:
           type: string
           enum:
+            - bad_request
             - route_not_found
             - method_not_allowed
             - bad_gateway
+            - service_unavailable
             - gateway_timeout
             - internal_error

@@ -8,7 +8,7 @@ use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, Request, Uri};
 use http_body_util::BodyExt;
-use http_body_util::combinators::BoxBody;
+use http_body_util::combinators::UnsyncBoxBody;
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -25,7 +25,7 @@ use crate::instrument::Outcome;
 pub type BodyError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Type-erased streaming HTTP body used across the gateway data plane.
-pub type ProxyBody = BoxBody<Bytes, BodyError>;
+pub type ProxyBody = UnsyncBoxBody<Bytes, BodyError>;
 
 const HOP_BY_HOP_HEADERS: [&str; 8] = [
     "connection",
@@ -170,7 +170,7 @@ impl UpstreamForwarder<ProxyBody> for HyperForwarder {
         let body = response
             .into_body()
             .map_err(|err| Box::new(err) as BodyError)
-            .boxed();
+            .boxed_unsync();
 
         Ok(UpstreamResponse {
             status,
@@ -318,13 +318,13 @@ mod tests {
     fn empty_body() -> ProxyBody {
         Full::new(Bytes::new())
             .map_err(|never| match never {})
-            .boxed()
+            .boxed_unsync()
     }
 
     fn text_body(s: &'static str) -> ProxyBody {
         Full::new(Bytes::from_static(s.as_bytes()))
             .map_err(|never| match never {})
-            .boxed()
+            .boxed_unsync()
     }
 
     #[tokio::test]
