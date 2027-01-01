@@ -595,4 +595,80 @@ mod tests {
         let resp2 = app.clone().oneshot(bad_proto).await.unwrap();
         assert_eq!(resp2.status(), StatusCode::BAD_REQUEST);
     }
+
+    #[tokio::test]
+    async fn maps_grpc_requests_and_outer_shed_timeout_to_trailers_only() {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+        assert!(is_grpc_request(&h));
+        h.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/grpc+proto; charset=utf-8"),
+        );
+        assert!(is_grpc_request(&h));
+        h.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/grpc-web"),
+        );
+        assert!(!is_grpc_request(&h));
+
+        for (err, expected_status, expected_msg) in [
+            (GatewayError::BadRequest, "3", "bad request"),
+            (GatewayError::NotFound, "12", "route not found"),
+            (
+                GatewayError::MethodNotAllowed {
+                    allow: vec![HttpMethod::Post],
+                },
+                "12",
+                "method not allowed",
+            ),
+            (
+                GatewayError::BadGateway("dial failed".into()),
+                "14",
+                "bad gateway",
+            ),
+            (GatewayError::GatewayTimeout, "4", "gateway timeout"),
+            (
+                GatewayError::ServiceUnavailable,
+                "14",
+                "service unavailable",
+            ),
+        ] {
+            let resp = map_grpc_gateway_error(err);
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers().get("grpc-status").unwrap(), expected_status);
+            assert_eq!(resp.headers().get("grpc-message").unwrap(), expected_msg);
+        }
+
+        // Exercise outer 503 LoadShed / 504 TimeoutLayer mapping via middleware.
+        let app_503 = Router::new()
+            .fallback(|| async { StatusCode::SERVICE_UNAVAILABLE })
+            .layer(axum::middleware::from_fn(map_grpc_outer_errors));
+        let resp_503 = app_503
+            .oneshot(
+                Request::post("/pkg.Svc/Call")
+                    .header(CONTENT_TYPE, "application/grpc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_503.status(), StatusCode::OK);
+        assert_eq!(resp_503.headers().get("grpc-status").unwrap(), "14");
+
+        let app_504 = Router::new()
+            .fallback(|| async { StatusCode::GATEWAY_TIMEOUT })
+            .layer(axum::middleware::from_fn(map_grpc_outer_errors));
+        let resp_504 = app_504
+            .oneshot(
+                Request::post("/pkg.Svc/Call")
+                    .header(CONTENT_TYPE, "application/grpc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_504.status(), StatusCode::OK);
+        assert_eq!(resp_504.headers().get("grpc-status").unwrap(), "4");
+    }
 }
