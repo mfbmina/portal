@@ -1,0 +1,14 @@
+# Sample declarative routing manifest for local development.
+# See docs/rules.md for the full schema, precedence rules, and examples.
+
+services:
+  - name: echo
+    url: http://127.0.0.1:9002
+
+rules:
+  - name: echo-all
+    paths:
+      - "*"
+    methods:
+      - "*"
+    service: echo

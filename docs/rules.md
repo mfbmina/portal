@@ -1,0 +1,320 @@
+# Portal Routing Rules Reference
+
+Portal is a DB-less declarative HTTP API gateway ([ADR-0004](adr/0004-dbless-declarative-yaml-gateway.md)).
+Incoming requests are matched against a YAML routing manifest loaded at startup and streamed concurrently to upstream services.
+
+This document is the canonical specification for the YAML schema, validation rules, matching precedence, and target resolution.
+
+---
+
+## 1. Configuration Loading and Startup Guarantees
+
+- **File path**: configured via the `SERVICE_GATEWAY__CONFIG_PATH` environment variable (defaults to `portal.yaml` in `.env.sample`).
+- **Fail-fast boot**: Portal reads, parses, and compiles the manifest before opening its HTTP listener. Any syntax error, unknown field, invalid URL/path/method, dangling service reference, or ambiguous route collision aborts startup with a clear validation error.
+- **Strict schema**: unknown YAML keys anywhere in the manifest (`services`, `rules`, `target`, or top level) are rejected (`deny_unknown_fields`).
+- **Reserved probe paths**: `/healthz` and `/readyz` are reserved for gateway health probes and cannot be claimed by routing rules.
+- **Readiness**: `/readyz` reports gateway readiness based on the compiled routing configuration, never on individual upstream backend availability.
+- **Reload model**: configuration is loaded once at boot; updating rules requires a rolling restart.
+
+---
+
+## 2. Top-Level Schema
+
+```yaml
+services:
+  - name: <string>        # required, non-empty, unique
+    url: <string>         # required, http:// or https:// base URL
+
+rules:
+  - name: <string>        # required, non-empty, unique
+    service: <string>     # required, must match a declared services[].name
+    paths: [<string>]     # optional, defaults to [] (matches any path)
+    methods: [<string>]   # optional, defaults to [] (matches any method)
+    target:               # optional, defaults to preserving incoming method & path
+      method: <string>    # optional, "" or omitted preserves incoming method
+      path: <string>      # optional, "" or omitted preserves incoming path
+```
+
+---
+
+## 3. Field-by-Field Reference
+
+### `services` (required)
+
+A non-empty list of upstream service definitions.
+
+| Field | Required | Type | Constraints & Semantics |
+|---|---|---|---|
+| `name` | **Yes** | `string` | Non-empty, unique across `services`. Referenced by `rules[].service`. |
+| `url` | **Yes** | `string` | Must use `http://` or `https://` with an explicit host. Must not contain embedded credentials (`user:pass@`), query strings (`?`), fragments (`#`), backslashes (`\`), or control characters. Trailing `/` is normalized. |
+
+### `rules` (required)
+
+A list of routing rules evaluated against incoming HTTP requests.
+
+| Field | Required | Type | Constraints & Semantics |
+|---|---|---|---|
+| `name` | **Yes** | `string` | Non-empty, unique across `rules`. Used in diagnostics, logs, and spans. |
+| `service` | **Yes** | `string` | Must reference an existing `services[].name`. |
+| `paths` | No | `list<string>` | Exact literal paths starting with `/` (e.g., `"/v1/users"`) or `"*"` to match any path. Omitting `paths` or setting `paths: []` is equivalent to `paths: ["*"]`. Paths must not contain `?`, `#`, `\`, `..` traversal segments, or control characters, and cannot be `/healthz` or `/readyz`. |
+| `methods` | No | `list<string>` | Uppercase HTTP verbs (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`) or `"*"` to match any method. Omitting `methods` or setting `methods: []` is equivalent to `methods: ["*"]`. |
+| `target` | No | `object` | Optional upstream request override. When omitted, the incoming request's method and path are forwarded unchanged. |
+| `target.method` | No | `string` | Uppercase HTTP verb (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`). Omitting it or setting `""` preserves the incoming request method. |
+| `target.path` | No | `string` | Literal path starting with `/` (no `?`, `#`, `\`, `..`, or control characters). Omitting it or setting `""` preserves the incoming request path. |
+
+---
+
+## 4. Matching and Specificity Precedence
+
+Every rule expands into `(path_pattern, method_pattern)` pairs:
+
+- `paths` omitted, `[]`, or `["*"]` produces `Any` path.
+- `methods` omitted, `[]`, or `["*"]` produces `Any` method.
+
+When an incoming request arrives, Portal selects the single most specific matching rule using a deterministic 4-tier precedence order (independent of rule ordering in the YAML file):
+
+1. **Tier 1 — Exact path + Exact method** (`("/orders", POST)`)
+2. **Tier 2 — Exact path + Any method** (`("/orders", *)`)
+3. **Tier 3 — Any path + Exact method** (`("*", DELETE)`)
+4. **Tier 4 — Any path + Any method** (`("*", *)`)
+
+### Duplicate Route Collisions
+
+If two rules claim the same `(path_pattern, method_pattern)` pair (including `[]` vs `["*"]` equivalence), startup fails with a validation error naming both conflicting rules.
+
+### Unmatched Requests (`404` vs `405`)
+
+- **No rule matches the path** (and no `*` path rule covers the request): Portal returns `404 Not Found` with JSON body `{"error":"route_not_found"}`.
+- **An exact-path rule matches the path, but no rule allows the incoming HTTP method** (and no `*` path rule covers that method): Portal returns `405 Method Not Allowed` with JSON body `{"error":"method_not_allowed"}` and an `Allow` header listing the permitted methods for that path.
+
+---
+
+## 5. Target Resolution Matrix
+
+Once a rule matches, Portal builds the upstream request URL and method as follows:
+
+| Incoming Request | `service.url` | `target.method` | `target.path` | Outbound Request |
+|---|---|---|---|---|
+| `GET /v1/users?active=true` | `http://127.0.0.1:9002` | *(omitted)* | *(omitted)* | `GET http://127.0.0.1:9002/v1/users?active=true` |
+| `GET /v1/users?active=true` | `http://127.0.0.1:9002/api` | *(omitted)* | *(omitted)* | `GET http://127.0.0.1:9002/api/v1/users?active=true` |
+| `GET /legacy/users?page=2` | `http://127.0.0.1:9002` | `POST` | `/v2/users/search` | `POST http://127.0.0.1:9002/v2/users/search?page=2` |
+| `POST /orders` | `http://127.0.0.1:9002` | `""` | `""` | `POST http://127.0.0.1:9002/orders` |
+
+Query parameters from the incoming request are preserved on the forwarded upstream request.
+
+---
+
+## 6. Valid Configuration Examples
+
+### Minimal Catch-All Pass-Through
+
+Omitting `paths`, `methods`, and `target` forwards every request unchanged to `foo`:
+
+<!-- portal:valid -->
+```yaml
+services:
+  - name: foo
+    url: http://127.0.0.1:9002
+
+rules:
+  - name: catch-all
+    service: foo
+```
+
+### Explicit Wildcard (`*`) and Empty `target`
+
+Equivalent catch-all using explicit `"*"` wildcards and empty `target` strings:
+
+<!-- portal:valid -->
+```yaml
+services:
+  - name: foo
+    url: http://127.0.0.1:9002
+
+rules:
+  - name: explicit-wildcard
+    paths: ["*"]
+    methods: ["*"]
+    service: foo
+    target:
+      method: ""
+      path: ""
+```
+
+### Multi-Path, Method-Restricted Rule (`405` on Disallowed Verbs)
+
+Restricts `/users` and `/accounts` to `GET` and `POST`. A `DELETE /users` request receives `405 Method Not Allowed` with `Allow: GET, POST`, while `GET /unknown` receives `404 Not Found`:
+
+<!-- portal:valid name="method-restricted" -->
+```yaml
+services:
+  - name: users-svc
+    url: http://127.0.0.1:9002
+
+rules:
+  - name: users-read-write
+    paths:
+      - /users
+      - /accounts
+    methods:
+      - GET
+      - POST
+    service: users-svc
+```
+
+### 4-Tier Precedence Coexistence
+
+Demonstrates all four specificity tiers coexisting without conflict:
+
+<!-- portal:valid name="precedence" -->
+```yaml
+services:
+  - name: orders-write
+    url: http://127.0.0.1:9001
+  - name: orders-read
+    url: http://127.0.0.1:9002
+  - name: audit-svc
+    url: http://127.0.0.1:9003
+  - name: fallback-svc
+    url: http://127.0.0.1:9004
+
+rules:
+  - name: default-fallback
+    service: fallback-svc
+
+  - name: delete-audit
+    methods: [DELETE]
+    service: audit-svc
+
+  - name: orders-any-method
+    paths: [/orders]
+    service: orders-read
+
+  - name: create-order
+    paths: [/orders]
+    methods: [POST]
+    service: orders-write
+```
+
+### Rewriting Method and Path with `target`
+
+Translates `GET /legacy/users` into an upstream `POST /v2/users/search` call:
+
+<!-- portal:valid name="target-rewrite" -->
+```yaml
+services:
+  - name: users-v2
+    url: https://users.internal:8443
+
+rules:
+  - name: legacy-users-search
+    paths: [/legacy/users]
+    methods: [GET]
+    service: users-v2
+    target:
+      method: POST
+      path: /v2/users/search
+```
+
+### Path-Only and Method-Only Rules
+
+`orders-all-methods` accepts any HTTP method on `/orders`; `health-options` handles `OPTIONS` on any path:
+
+<!-- portal:valid -->
+```yaml
+services:
+  - name: orders-svc
+    url: http://127.0.0.1:9002
+  - name: cors-svc
+    url: http://127.0.0.1:9003
+
+rules:
+  - name: orders-all-methods
+    paths: [/orders]
+    service: orders-svc
+
+  - name: global-options
+    methods: [OPTIONS]
+    service: cors-svc
+```
+
+---
+
+## 7. Invalid Configurations (Rejected at Startup)
+
+### Missing Required Rule `name` or `service`
+
+<!-- portal:invalid -->
+```yaml
+services:
+  - name: foo
+    url: http://127.0.0.1:9002
+
+rules:
+  - name: ""
+    paths: [/items]
+    service: foo
+```
+
+### Reference to Undeclared Service
+
+<!-- portal:invalid -->
+```yaml
+services:
+  - name: foo
+    url: http://127.0.0.1:9002
+
+rules:
+  - name: broken-ref
+    paths: [/items]
+    service: does-not-exist
+```
+
+### Duplicate `(path, method)` Collision
+
+<!-- portal:invalid -->
+```yaml
+services:
+  - name: foo
+    url: http://127.0.0.1:9002
+
+rules:
+  - name: first-rule
+    paths: [/items]
+    methods: [GET]
+    service: foo
+
+  - name: conflicting-rule
+    paths: [/items]
+    methods: [GET]
+    service: foo
+```
+
+### Reserved Probe Path (`/healthz` or `/readyz`)
+
+<!-- portal:invalid -->
+```yaml
+services:
+  - name: foo
+    url: http://127.0.0.1:9002
+
+rules:
+  - name: hijack-healthz
+    paths: [/healthz]
+    service: foo
+```
+
+### Unknown Field Rejected by Schema
+
+<!-- portal:invalid -->
+```yaml
+services:
+  - name: foo
+    url: http://127.0.0.1:9002
+
+rules:
+  - name: legacy-strip
+    paths: [/items]
+    service: foo
+    strip_path: true
+```
