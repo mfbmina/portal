@@ -1,0 +1,12 @@
+http:
+  routers:
+    echo:
+      rule: "Path(`/echo`)"
+      entryPoints:
+        - web
+      service: echo
+  services:
+    echo:
+      loadBalancer:
+        servers:
+          - url: "http://upstream:8080"
