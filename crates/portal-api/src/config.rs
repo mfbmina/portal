@@ -50,6 +50,8 @@ pub struct GatewaySettings {
     pub upstream_pool_max_idle_per_host: usize,
     /// Maximum concurrent active upgraded L7 tunnels before shedding with 503.
     pub max_concurrent_upgrades: usize,
+    /// Maximum concurrent active streaming HTTP responses before shedding with 503.
+    pub max_concurrent_streams: usize,
     /// Enables per-request HTTP telemetry (spans, RED metrics, and access logs).
     pub http_telemetry_enabled: bool,
 }
@@ -122,6 +124,11 @@ impl ApiConfig {
                 "max_concurrent_upgrades must be greater than 0".into(),
             ));
         }
+        if g.max_concurrent_streams == 0 {
+            return Err(ConfigError::Message(
+                "max_concurrent_streams must be greater than 0".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -136,6 +143,7 @@ impl ApiConfig {
             .set_default("gateway.max_concurrent_requests", 1_024_i64)?
             .set_default("gateway.upstream_pool_max_idle_per_host", 256_i64)?
             .set_default("gateway.max_concurrent_upgrades", 1_024_i64)?
+            .set_default("gateway.max_concurrent_streams", 1_024_i64)?
             .set_default("gateway.http_telemetry_enabled", true)
     }
 }
@@ -158,6 +166,7 @@ mod tests {
         assert_eq!(cfg.gateway.max_concurrent_requests, 1_024);
         assert_eq!(cfg.gateway.upstream_pool_max_idle_per_host, 256);
         assert_eq!(cfg.gateway.max_concurrent_upgrades, 1_024);
+        assert_eq!(cfg.gateway.max_concurrent_streams, 1_024);
         assert!(cfg.gateway.http_telemetry_enabled);
     }
 
@@ -182,5 +191,9 @@ mod tests {
         let mut cfg5 = ApiConfig::defaults().unwrap();
         cfg5.gateway.max_concurrent_upgrades = 0;
         assert!(cfg5.validate().is_err());
+
+        let mut cfg6 = ApiConfig::defaults().unwrap();
+        cfg6.gateway.max_concurrent_streams = 0;
+        assert!(cfg6.validate().is_err());
     }
 }
