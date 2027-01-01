@@ -139,22 +139,22 @@ fn docs_rules_examples_parse_compile_and_match_as_documented() {
         .expect("docs/rules.md must include a <!-- portal:valid name=\"precedence\" --> example");
 
     let exact_both = precedence_table
-        .match_request("/orders", HttpMethod::Post)
+        .match_request("/orders", HttpMethod::Post, None, &[])
         .expect("POST /orders matches exact path + exact method");
     assert_eq!(exact_both.rule_name, "create-order");
 
     let exact_path_any_method = precedence_table
-        .match_request("/orders", HttpMethod::Get)
+        .match_request("/orders", HttpMethod::Get, None, &[])
         .expect("GET /orders falls back to exact path + any method");
     assert_eq!(exact_path_any_method.rule_name, "orders-any-method");
 
     let any_path_exact_method = precedence_table
-        .match_request("/other", HttpMethod::Delete)
+        .match_request("/other", HttpMethod::Delete, None, &[])
         .expect("DELETE /other matches any path + exact method");
     assert_eq!(any_path_exact_method.rule_name, "delete-audit");
 
     let catch_all = precedence_table
-        .match_request("/other", HttpMethod::Get)
+        .match_request("/other", HttpMethod::Get, None, &[])
         .expect("GET /other falls back to catch-all");
     assert_eq!(catch_all.rule_name, "default-fallback");
 
@@ -166,7 +166,7 @@ fn docs_rules_examples_parse_compile_and_match_as_documented() {
         );
 
     let rewritten = rewrite_table
-        .match_request("/legacy/users", HttpMethod::Get)
+        .match_request("/legacy/users", HttpMethod::Get, None, &[])
         .expect("GET /legacy/users matches rewrite rule");
     assert_eq!(rewritten.method, HttpMethod::Post);
     assert_eq!(rewritten.upstream_path, "/v2/users/search");
@@ -179,13 +179,13 @@ fn docs_rules_examples_parse_compile_and_match_as_documented() {
         );
 
     assert_eq!(
-        method_restricted_table.match_request("/users", HttpMethod::Delete),
+        method_restricted_table.match_request("/users", HttpMethod::Delete, None, &[]),
         Err(RouteMatchError::MethodNotAllowed {
             allow: vec![HttpMethod::Get, HttpMethod::Post],
         })
     );
     assert_eq!(
-        method_restricted_table.match_request("/unknown", HttpMethod::Get),
+        method_restricted_table.match_request("/unknown", HttpMethod::Get, None, &[]),
         Err(RouteMatchError::NotFound)
     );
 }

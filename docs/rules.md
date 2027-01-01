@@ -179,21 +179,21 @@ services:
     url: http://127.0.0.1:9004
 
 rules:
-  - name: default-fallback
-    service: fallback-svc
-
-  - name: delete-audit
-    methods: [DELETE]
-    service: audit-svc
+  - name: create-order
+    paths: [/orders]
+    methods: [POST]
+    service: orders-write
 
   - name: orders-any-method
     paths: [/orders]
     service: orders-read
 
-  - name: create-order
-    paths: [/orders]
-    methods: [POST]
-    service: orders-write
+  - name: delete-audit
+    methods: [DELETE]
+    service: audit-svc
+
+  - name: default-fallback
+    service: fallback-svc
 ```
 
 ### Rewriting Method and Path with `target`
@@ -270,7 +270,7 @@ rules:
     service: does-not-exist
 ```
 
-### Duplicate `(path, method)` Collision
+### Duplicate Rule `name`
 
 <!-- portal:invalid -->
 ```yaml
@@ -279,14 +279,14 @@ services:
     url: http://127.0.0.1:9002
 
 rules:
-  - name: first-rule
+  - name: duplicate-rule
     paths: [/items]
     methods: [GET]
     service: foo
 
-  - name: conflicting-rule
-    paths: [/items]
-    methods: [GET]
+  - name: duplicate-rule
+    paths: [/other]
+    methods: [POST]
     service: foo
 ```
 

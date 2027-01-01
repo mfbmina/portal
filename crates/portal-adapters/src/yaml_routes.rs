@@ -1,12 +1,13 @@
 //! Declarative YAML routing manifest loader implementing [`RouteConfigSource`].
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use portal_core::Error;
 use portal_core::gateway::model::{
-    GatewayConfig, MethodPattern, PathPattern, RoutingRule, ServiceTarget, TargetOverride,
-    UpstreamBaseUrl,
+    GatewayConfig, HostPattern, MethodPattern, PathPattern, RoutingRule, ServiceTarget,
+    TargetOverride, UpstreamBaseUrl,
 };
 use portal_core::gateway::ports::RouteConfigSource;
 use serde::Deserialize;
@@ -122,8 +123,10 @@ fn convert_rule(raw: RawRuleYaml) -> Result<RoutingRule, Error> {
 
     Ok(RoutingRule {
         name: raw.name,
+        hosts: vec![HostPattern::Any],
         paths,
         methods,
+        headers: BTreeMap::new(),
         service: raw.service,
         target,
     })
@@ -157,8 +160,6 @@ services:
   - name: foo
     url: http://127.0.0.1:9002
 rules:
-  - name: catch-all
-    service: foo
   - name: exact-override
     paths: ["/legacy"]
     methods: ["GET"]
@@ -166,18 +167,24 @@ rules:
     target:
       method: "POST"
       path: "/v2/modern"
+  - name: catch-all
+    service: foo
 "#;
 
         let cfg = YamlRouteConfigSource::parse_str(yaml).unwrap();
         let table = RoutingTable::compile(cfg).unwrap();
         assert_eq!(table.route_count(), 2);
 
-        let exact = table.match_request("/legacy", HttpMethod::Get).unwrap();
+        let exact = table
+            .match_request("/legacy", HttpMethod::Get, None, &[])
+            .unwrap();
         assert_eq!(exact.rule_name, "exact-override");
         assert_eq!(exact.method, HttpMethod::Post);
         assert_eq!(exact.upstream_path, "/v2/modern");
 
-        let fallback = table.match_request("/other", HttpMethod::Patch).unwrap();
+        let fallback = table
+            .match_request("/other", HttpMethod::Patch, None, &[])
+            .unwrap();
         assert_eq!(fallback.rule_name, "catch-all");
         assert_eq!(fallback.method, HttpMethod::Patch);
         assert_eq!(fallback.upstream_path, "/other");

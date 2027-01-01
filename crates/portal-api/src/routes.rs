@@ -194,6 +194,7 @@ fn error_response(status: StatusCode, code: &'static str, allow: Option<String>)
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Mutex;
 
     use async_trait::async_trait;
@@ -256,8 +257,10 @@ mod tests {
                 }],
                 rules: vec![RoutingRule {
                     name: "users-get".into(),
+                    hosts: vec![],
                     paths: vec![PathPattern::Exact("/v1/users".into())],
                     methods: vec![MethodPattern::Exact(HttpMethod::Get)],
+                    headers: BTreeMap::new(),
                     service: "users".into(),
                     target: TargetOverride::default(),
                 }],
