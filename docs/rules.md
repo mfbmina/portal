@@ -28,6 +28,7 @@ services:
 rules:
   - name: <string>        # required, non-empty, unique
     service: <string>     # required, must match a declared services[].name
+    priority: <u32>       # optional, 0..=4294967295; computed via point system when omitted
     hosts: [<string>]     # optional, defaults to [] (matches any host)
     paths: [<string>]     # optional, defaults to [] (matches any path)
     methods: [<string>]   # optional, defaults to [] (matches any method)
@@ -59,6 +60,7 @@ A list of routing rules evaluated against incoming HTTP requests.
 |---|---|---|---|
 | `name` | **Yes** | `string` | Non-empty, unique across `rules`. Used in diagnostics, logs, and spans. |
 | `service` | **Yes** | `string` | Must reference an existing `services[].name`. |
+| `priority` | No | `integer` (`u32`) | Explicit rule priority (`0` to `4294967295`). When provided, the point system is ignored and this value is used directly. When omitted, priority is computed from the rule's matching criteria. |
 | `hosts` | No | `list<string>` | Hostnames (e.g., `"google.com"`) or `"*"` to match any host (including requests with no `Host` header). Omitting `hosts` or setting `hosts: []` is equivalent to `hosts: ["*"]`. Hostnames are compared case-insensitively and any incoming `:port` is ignored. Rule entries must not include ports, `/`, `?`, `#`, `\`, `@`, or whitespace. |
 | `paths` | No | `list<string>` | Exact literal paths starting with `/` (e.g., `"/v1/users"`) or `"*"` to match any path. Omitting `paths` or setting `paths: []` is equivalent to `paths: ["*"]`. Paths must not contain `?`, `#`, `\`, `..` traversal segments, or control characters, and cannot be `/healthz` or `/readyz`. |
 | `methods` | No | `list<string>` | Uppercase HTTP verbs (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`) or `"*"` to match any method. Omitting `methods` or setting `methods: []` is equivalent to `methods: ["*"]`. |
@@ -69,7 +71,7 @@ A list of routing rules evaluated against incoming HTTP requests.
 
 ---
 
-## 4. Matching and Declaration-Order Precedence
+## 4. Matching and Priority Precedence
 
 Every rule specifies up to four matching dimensions (`hosts`, `paths`, `methods`, `headers`):
 
@@ -78,7 +80,17 @@ Every rule specifies up to four matching dimensions (`hosts`, `paths`, `methods`
 - `methods` omitted, `[]`, or `["*"]` matches any method.
 - `headers` omitted or `{}` matches any headers; otherwise **every** listed `(name, value)` must match (case-insensitive on `name`, exact on `value`).
 
-When an incoming request arrives, Portal evaluates rules in **YAML declaration order** and selects the **first rule** where **all** specified dimensions match.
+When an incoming request arrives, Portal evaluates rules in **descending priority order** (higher priority = higher precedence) and selects the **first rule** where **all** specified dimensions match. When two rules have the same priority, **YAML declaration order** breaks the tie.
+
+### Priority Calculation
+
+1. **Explicit `priority` (`0..=4294967295`)**: if `priority` is set on the rule, Portal ignores the point system and uses the given `u32` value.
+2. **Point system (when `priority` is omitted)**:
+   - `+1` point per exact `methods` entry (wildcards/omitted add `0`).
+   - `+1` point per `headers` entry.
+   - `+1` point per character in each exact `hosts` entry (wildcards/omitted add `0`).
+   - `+1` point per character in each exact `paths` entry (wildcards/omitted add `0`).
+   - Points are summed with saturating `u32` arithmetic (capped at `4294967295`).
 
 ### Unmatched Requests (`404` vs `405`)
 
@@ -259,6 +271,30 @@ rules:
     service: cors-svc
 ```
 
+### Explicit Priority Override
+
+Explicit `priority` overrides the point system, so `catch-all-override` (`priority: 100`) wins over `specific-low` (`priority: 1`):
+
+<!-- portal:valid name="explicit-priority" -->
+```yaml
+services:
+  - name: primary-svc
+    url: http://127.0.0.1:9001
+  - name: override-svc
+    url: http://127.0.0.1:9002
+
+rules:
+  - name: specific-low
+    priority: 1
+    paths: [/v1/users]
+    methods: [GET]
+    service: primary-svc
+
+  - name: catch-all-override
+    priority: 100
+    service: override-svc
+```
+
 ---
 
 ## 7. Invalid Configurations (Rejected at Startup)
@@ -338,4 +374,18 @@ rules:
     paths: [/items]
     service: foo
     strip_path: true
+```
+
+### Out-of-Range `priority`
+
+<!-- portal:invalid -->
+```yaml
+services:
+  - name: foo
+    url: http://127.0.0.1:9002
+
+rules:
+  - name: negative-priority
+    priority: -1
+    service: foo
 ```

@@ -263,6 +263,7 @@ mod tests {
                 }],
                 rules: vec![RoutingRule {
                     name: "users-get".into(),
+                    priority: None,
                     hosts: vec![],
                     paths: vec![PathPattern::Exact("/v1/users".into())],
                     methods: vec![MethodPattern::Exact(HttpMethod::Get)],
@@ -395,6 +396,7 @@ mod tests {
                 }],
                 rules: vec![RoutingRule {
                     name: "google-users".into(),
+                    priority: None,
                     hosts: vec![HostPattern::Exact("google.com".into())],
                     paths: vec![PathPattern::Exact("/legacy/users".into())],
                     methods: vec![MethodPattern::Exact(HttpMethod::Get)],
