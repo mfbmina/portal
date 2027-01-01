@@ -118,7 +118,7 @@ pub fn init(service_name: &str, env: &str, log_cfg: &LogConfig) -> Result<Teleme
     Ok(guard)
 }
 
-fn should_export_otel_log(target: &str) -> bool {
+pub(crate) fn should_export_otel_log(target: &str) -> bool {
     let root = target.split("::").next().unwrap_or("");
     !(root.starts_with("opentelemetry")
         || matches!(root, "tonic" | "h2" | "hyper" | "hyper_util" | "tower"))
@@ -163,7 +163,7 @@ fn resolve_env_filter(log_cfg: &LogConfig) -> Result<EnvFilter, Error> {
     resolve_env_filter_with(std::env::var("RUST_LOG").ok(), &log_cfg.level)
 }
 
-fn resolve_env_filter_with(
+pub(crate) fn resolve_env_filter_with(
     rust_log: Option<String>,
     fallback_level: &str,
 ) -> Result<EnvFilter, Error> {
@@ -174,7 +174,7 @@ fn resolve_env_filter_with(
         .map_err(|err| Error::Telemetry(format!("invalid log filter {directive:?}: {err}")))
 }
 
-fn build_fmt_layer<S, W>(
+pub(crate) fn build_fmt_layer<S, W>(
     format: LogFormat,
     writer: W,
     span_events: FmtSpan,
@@ -217,10 +217,13 @@ where
             .get::<tracing_opentelemetry::OtelData>()
     {
         let parent_sc = otel_data.parent_cx.span().span_context().clone();
-        let trace_id = otel_data
-            .builder
-            .trace_id
-            .or_else(|| parent_sc.is_valid().then(|| parent_sc.trace_id()));
+        // When `span.set_parent(...)` is called after span creation, `parent_cx`
+        // holds the authoritative trace_id while `builder.trace_id` may still hold
+        // the pre-parenting fallback ID.
+        let trace_id = parent_sc
+            .is_valid()
+            .then(|| parent_sc.trace_id())
+            .or(otel_data.builder.trace_id);
         let span_id = otel_data
             .builder
             .span_id
