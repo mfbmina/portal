@@ -6,7 +6,7 @@ pub mod routes;
 use std::sync::Arc;
 
 use portal_adapters::AdapterError;
-use portal_adapters::http_forwarder::{HyperForwarder, ProxyBody};
+use portal_adapters::http_forwarder::{ForwardBody, HyperForwarder};
 use portal_adapters::yaml_routes::YamlRouteConfigSource;
 use portal_core::Error as CoreError;
 use portal_core::gateway::ports::{GatewayDeps, RouteConfigSource};
@@ -45,7 +45,7 @@ struct ApiDeps {
     forwarder: HyperForwarder,
 }
 
-impl GatewayDeps<ProxyBody> for ApiDeps {
+impl GatewayDeps<ForwardBody> for ApiDeps {
     type Forwarder = HyperForwarder;
 
     fn forwarder(&self) -> &Self::Forwarder {
@@ -80,11 +80,18 @@ async fn boot(cfg: ApiConfig) -> Result<(), Error> {
         "loaded gateway routing table"
     );
 
+    let (stop_tx, mut stop_rx) = watch::channel(false);
     let forwarder = HyperForwarder::with_pool_max_idle_per_host(
         cfg.gateway.upstream_connect_timeout(),
         cfg.gateway.upstream_timeout(),
         cfg.gateway.upstream_pool_max_idle_per_host,
-    )?;
+    )?
+    .with_upgrade_config(
+        cfg.gateway.upgrade_idle_timeout(),
+        cfg.gateway.max_concurrent_upgrades,
+        stop_rx.clone(),
+    );
+    let tunnel_forwarder = forwarder.clone();
     let gateway = Arc::new(GatewayService::new(routing_table, ApiDeps { forwarder }));
 
     // DB-less gateway readiness (ADR-0004): upstream services are deliberately
@@ -93,7 +100,6 @@ async fn boot(cfg: ApiConfig) -> Result<(), Error> {
     let readiness = Readiness::new();
     let probe = gateway_readiness_probe();
 
-    let (stop_tx, mut stop_rx) = watch::channel(false);
     let evaluator = readiness.spawn_evaluator(probe, async move {
         let _ = stop_rx.wait_for(|&stopped| stopped).await;
     });
@@ -114,14 +120,21 @@ async fn boot(cfg: ApiConfig) -> Result<(), Error> {
         cfg.gateway.request_timeout(),
         telemetry,
     );
+    let shutdown_tx = stop_tx.clone();
     let serve_result = axum::serve(
         portal_runtime::http::NoDelayListener::new(listener),
         app.into_make_service_with_connect_info::<portal_runtime::http::PeerAddr>(),
     )
-    .with_graceful_shutdown(portal_runtime::shutdown::signal())
+    .with_graceful_shutdown(async move {
+        portal_runtime::shutdown::signal().await;
+        let _ = shutdown_tx.send(true);
+    })
     .await;
 
     let _ = stop_tx.send(true);
+    tunnel_forwarder
+        .drain_upgrades(std::time::Duration::from_secs(2))
+        .await;
     let _ = evaluator.await;
 
     serve_result?;

@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::any;
 use http_body_util::BodyExt;
-use portal_adapters::http_forwarder::{HyperForwarder, ProxyBody};
+use portal_adapters::http_forwarder::{ForwardBody, HyperForwarder};
 use portal_adapters::yaml_routes::YamlRouteConfigSource;
 use portal_core::gateway::ports::{GatewayDeps, UpstreamForwarder};
 use portal_core::gateway::{GatewayService, RoutingTable};
@@ -22,7 +22,7 @@ struct TestDeps {
     forwarder: HyperForwarder,
 }
 
-impl GatewayDeps<ProxyBody> for TestDeps {
+impl GatewayDeps<ForwardBody> for TestDeps {
     type Forwarder = HyperForwarder;
 
     fn forwarder(&self) -> &Self::Forwarder {

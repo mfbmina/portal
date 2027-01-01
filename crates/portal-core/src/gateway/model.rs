@@ -515,6 +515,9 @@ pub enum GatewayError {
     /// Upstream connection or response timed out.
     #[error("gateway timeout")]
     GatewayTimeout,
+    /// Gateway shed the request or upgrade because concurrency capacity was exhausted.
+    #[error("service unavailable")]
+    ServiceUnavailable,
 }
 
 impl From<RouteMatchError> for GatewayError {

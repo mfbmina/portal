@@ -21,6 +21,10 @@ pub struct GatewaySettings {
     pub max_concurrent_requests: usize,
     /// Maximum idle HTTP connections retained per upstream host.
     pub upstream_pool_max_idle_per_host: usize,
+    /// Idle timeout for upgraded L7 tunnels (e.g. WebSockets) in milliseconds.
+    pub upgrade_idle_timeout_ms: u64,
+    /// Maximum concurrent active upgraded L7 tunnels before shedding with 503.
+    pub max_concurrent_upgrades: usize,
     /// Enables per-request HTTP telemetry (spans, RED metrics, and access logs).
     pub http_telemetry_enabled: bool,
 }
@@ -42,6 +46,12 @@ impl GatewaySettings {
     #[must_use]
     pub const fn request_timeout(&self) -> Duration {
         Duration::from_millis(self.request_timeout_ms)
+    }
+
+    /// Returns the idle timeout for upgraded L7 tunnels as a [`Duration`].
+    #[must_use]
+    pub const fn upgrade_idle_timeout(&self) -> Duration {
+        Duration::from_millis(self.upgrade_idle_timeout_ms)
     }
 }
 
@@ -106,6 +116,16 @@ impl ApiConfig {
                 "upstream_pool_max_idle_per_host must be greater than 0".into(),
             ));
         }
+        if g.upgrade_idle_timeout_ms == 0 {
+            return Err(ConfigError::Message(
+                "upgrade_idle_timeout_ms must be greater than 0".into(),
+            ));
+        }
+        if g.max_concurrent_upgrades == 0 {
+            return Err(ConfigError::Message(
+                "max_concurrent_upgrades must be greater than 0".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -119,6 +139,8 @@ impl ApiConfig {
             .set_default("gateway.request_timeout_ms", 30_000_i64)?
             .set_default("gateway.max_concurrent_requests", 1_024_i64)?
             .set_default("gateway.upstream_pool_max_idle_per_host", 256_i64)?
+            .set_default("gateway.upgrade_idle_timeout_ms", 60_000_i64)?
+            .set_default("gateway.max_concurrent_upgrades", 1_024_i64)?
             .set_default("gateway.http_telemetry_enabled", true)
     }
 }
@@ -140,6 +162,8 @@ mod tests {
         assert_eq!(cfg.gateway.request_timeout_ms, 30_000);
         assert_eq!(cfg.gateway.max_concurrent_requests, 1_024);
         assert_eq!(cfg.gateway.upstream_pool_max_idle_per_host, 256);
+        assert_eq!(cfg.gateway.upgrade_idle_timeout_ms, 60_000);
+        assert_eq!(cfg.gateway.max_concurrent_upgrades, 1_024);
         assert!(cfg.gateway.http_telemetry_enabled);
     }
 
@@ -156,5 +180,13 @@ mod tests {
         let mut cfg3 = ApiConfig::defaults().unwrap();
         cfg3.gateway.upstream_pool_max_idle_per_host = 0;
         assert!(cfg3.validate().is_err());
+
+        let mut cfg4 = ApiConfig::defaults().unwrap();
+        cfg4.gateway.upgrade_idle_timeout_ms = 0;
+        assert!(cfg4.validate().is_err());
+
+        let mut cfg5 = ApiConfig::defaults().unwrap();
+        cfg5.gateway.max_concurrent_upgrades = 0;
+        assert!(cfg5.validate().is_err());
     }
 }
