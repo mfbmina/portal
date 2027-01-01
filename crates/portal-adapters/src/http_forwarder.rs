@@ -1,7 +1,7 @@
 //! Connection-pooled, streaming HTTP/HTTPS reverse-proxy adapter implementing [`UpstreamForwarder`].
 
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -13,6 +13,8 @@ use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::{Histogram, Meter};
 use opentelemetry::propagation::Injector;
 use portal_core::gateway::model::{GatewayError, HttpMethod, UpstreamRequest, UpstreamResponse};
 use portal_core::gateway::ports::UpstreamForwarder;
@@ -43,6 +45,7 @@ const HOP_BY_HOP_HEADERS: [&str; 8] = [
 pub struct HyperForwarder {
     client: Client<hyper_rustls::HttpsConnector<HttpConnector>, ProxyBody>,
     upstream_timeout: Duration,
+    request_duration: Histogram<f64>,
 }
 
 impl HyperForwarder {
@@ -52,6 +55,20 @@ impl HyperForwarder {
     ///
     /// Returns [`AdapterError::Config`] if the platform TLS root store cannot be loaded.
     pub fn new(
+        connect_timeout: Duration,
+        upstream_timeout: Duration,
+    ) -> Result<Self, AdapterError> {
+        let meter = opentelemetry::global::meter("portal");
+        Self::with_meter(&meter, connect_timeout, upstream_timeout)
+    }
+
+    /// Builds a forwarder recording client RED metrics on the given OpenTelemetry [`Meter`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdapterError::Config`] if the platform TLS root store cannot be loaded.
+    pub fn with_meter(
+        meter: &Meter,
         connect_timeout: Duration,
         upstream_timeout: Duration,
     ) -> Result<Self, AdapterError> {
@@ -74,10 +91,77 @@ impl HyperForwarder {
             .pool_idle_timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(32)
             .build(https);
+        let request_duration = meter
+            .f64_histogram("http.client.request.duration")
+            .with_unit("s")
+            .with_description("Duration of outbound HTTP client requests to upstream services.")
+            .build();
         Ok(Self {
             client,
             upstream_timeout,
+            request_duration,
         })
+    }
+
+    fn record_metric(
+        &self,
+        started: Instant,
+        service: &str,
+        rule: &str,
+        method: &'static str,
+        outcome: Outcome,
+    ) {
+        let mut attrs = Vec::with_capacity(5);
+        attrs.push(KeyValue::new("service", service.to_owned()));
+        attrs.push(KeyValue::new("rule", rule.to_owned()));
+        attrs.push(KeyValue::new("http.request.method", method));
+        attrs.push(KeyValue::new("outcome", outcome.as_str()));
+        if let Outcome::Failed(Some(code)) = outcome {
+            attrs.push(KeyValue::new("error.type", code));
+        }
+        self.request_duration
+            .record(started.elapsed().as_secs_f64(), &attrs);
+    }
+}
+
+/// Ensures cancelled `forward()` futures still record an outcome and metric.
+struct ClientCallGuard<'a> {
+    forwarder: &'a HyperForwarder,
+    started: Instant,
+    service: String,
+    rule: String,
+    method: &'static str,
+    span: tracing::Span,
+    finished: bool,
+}
+
+impl ClientCallGuard<'_> {
+    fn finish(mut self, outcome: Outcome) {
+        self.finished = true;
+        self.span.record("outcome", outcome.as_str());
+        self.forwarder.record_metric(
+            self.started,
+            &self.service,
+            &self.rule,
+            self.method,
+            outcome,
+        );
+    }
+}
+
+impl Drop for ClientCallGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let outcome = Outcome::Failed(Some("cancelled"));
+            self.span.record("outcome", outcome.as_str());
+            self.forwarder.record_metric(
+                self.started,
+                &self.service,
+                &self.rule,
+                self.method,
+                outcome,
+            );
+        }
     }
 }
 
@@ -110,11 +194,20 @@ impl UpstreamForwarder<ProxyBody> for HyperForwarder {
         &self,
         request: UpstreamRequest<ProxyBody>,
     ) -> Result<UpstreamResponse<ProxyBody>, GatewayError> {
-        let span = tracing::Span::current();
+        let call_guard = ClientCallGuard {
+            forwarder: self,
+            started: Instant::now(),
+            service: request.service_name.clone(),
+            rule: request.rule_name.clone(),
+            method: request.method.as_str(),
+            span: tracing::Span::current(),
+            finished: false,
+        };
+
         let uri = match build_upstream_uri(&request) {
             Ok(uri) => uri,
             Err(err) => {
-                span.record("outcome", Outcome::Failed(Some("invalid_request")).as_str());
+                call_guard.finish(Outcome::Failed(Some("invalid_request")));
                 return Err(err);
             }
         };
@@ -130,7 +223,7 @@ impl UpstreamForwarder<ProxyBody> for HyperForwarder {
         {
             Ok(req) => req,
             Err(err) => {
-                span.record("outcome", Outcome::Failed(Some("invalid_request")).as_str());
+                call_guard.finish(Outcome::Failed(Some("invalid_request")));
                 return Err(GatewayError::BadGateway(format!(
                     "failed to build upstream request: {err}"
                 )));
@@ -145,7 +238,7 @@ impl UpstreamForwarder<ProxyBody> for HyperForwarder {
         .await
         {
             Ok(Ok(resp)) => {
-                span.record("outcome", Outcome::Succeeded.as_str());
+                call_guard.finish(Outcome::Succeeded);
                 resp
             }
             Ok(Err(err)) => {
@@ -154,13 +247,11 @@ impl UpstreamForwarder<ProxyBody> for HyperForwarder {
                 } else {
                     "upstream_io"
                 };
-                span.record("outcome", Outcome::Failed(Some(code)).as_str());
-                tracing::warn!(%err, code, "upstream request failed");
+                call_guard.finish(Outcome::Failed(Some(code)));
                 return Err(GatewayError::BadGateway(format!("upstream error: {err}")));
             }
             Err(_) => {
-                span.record("outcome", Outcome::Failed(Some("timeout")).as_str());
-                tracing::warn!("upstream request timed out");
+                call_guard.finish(Outcome::Failed(Some("timeout")));
                 return Err(GatewayError::GatewayTimeout);
             }
         };
@@ -525,5 +616,184 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err2, GatewayError::BadGateway(_)));
+    }
+
+    #[tokio::test]
+    async fn records_client_request_duration_aggregated_by_rule_and_service() {
+        use std::sync::Arc;
+
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::error::OTelSdkResult;
+        use opentelemetry_sdk::metrics::MetricResult;
+        use opentelemetry_sdk::metrics::data::{Histogram, ResourceMetrics};
+        use opentelemetry_sdk::metrics::reader::MetricReader;
+        use opentelemetry_sdk::metrics::{ManualReader, SdkMeterProvider};
+
+        #[derive(Clone, Debug)]
+        struct SharedReader(Arc<ManualReader>);
+
+        impl MetricReader for SharedReader {
+            fn register_pipeline(
+                &self,
+                pipeline: std::sync::Weak<opentelemetry_sdk::metrics::Pipeline>,
+            ) {
+                self.0.register_pipeline(pipeline);
+            }
+            fn collect(&self, rm: &mut ResourceMetrics) -> MetricResult<()> {
+                self.0.collect(rm)
+            }
+            fn force_flush(&self) -> OTelSdkResult {
+                self.0.force_flush()
+            }
+            fn shutdown(&self) -> OTelSdkResult {
+                self.0.shutdown()
+            }
+            fn temporality(
+                &self,
+                kind: opentelemetry_sdk::metrics::InstrumentKind,
+            ) -> opentelemetry_sdk::metrics::Temporality {
+                self.0.temporality(kind)
+            }
+        }
+
+        let reader = SharedReader(Arc::new(ManualReader::builder().build()));
+        let meter_provider = SdkMeterProvider::builder()
+            .with_reader(reader.clone())
+            .build();
+        let meter = meter_provider.meter("test");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+        });
+
+        let forwarder =
+            HyperForwarder::with_meter(&meter, Duration::from_secs(1), Duration::from_millis(50))
+                .unwrap();
+
+        let resp = forwarder
+            .forward(UpstreamRequest {
+                rule_name: "orders-create".into(),
+                service_name: "orders-svc".into(),
+                method: HttpMethod::Post,
+                upstream_base_url: UpstreamBaseUrl::parse(&format!("http://{addr}")).unwrap(),
+                upstream_path: "/orders".into(),
+                raw_query: None,
+                headers: vec![],
+                client_ip: None,
+                original_host: None,
+                original_proto: None,
+                body: empty_body(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let _ = forwarder
+            .forward(UpstreamRequest {
+                rule_name: "orders-fail".into(),
+                service_name: "orders-svc".into(),
+                method: HttpMethod::Get,
+                upstream_base_url: UpstreamBaseUrl::parse(&format!("http://{closed_addr}"))
+                    .unwrap(),
+                upstream_path: "/orders".into(),
+                raw_query: None,
+                headers: vec![],
+                client_ip: None,
+                original_host: None,
+                original_proto: None,
+                body: empty_body(),
+            })
+            .await
+            .unwrap_err();
+
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let _stall = tokio::spawn(async move {
+            let (_socket, _) = slow_listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let _ = forwarder
+            .forward(UpstreamRequest {
+                rule_name: "orders-slow".into(),
+                service_name: "orders-svc".into(),
+                method: HttpMethod::Delete,
+                upstream_base_url: UpstreamBaseUrl::parse(&format!("http://{slow_addr}")).unwrap(),
+                upstream_path: "/orders".into(),
+                raw_query: None,
+                headers: vec![],
+                client_ip: None,
+                original_host: None,
+                original_proto: None,
+                body: empty_body(),
+            })
+            .await
+            .unwrap_err();
+
+        let mut rm = ResourceMetrics {
+            resource: opentelemetry_sdk::Resource::builder_empty().build(),
+            scope_metrics: Vec::new(),
+        };
+        reader.collect(&mut rm).unwrap();
+        let metric = rm
+            .scope_metrics
+            .iter()
+            .flat_map(|sm| sm.metrics.iter())
+            .find(|m| m.name == "http.client.request.duration")
+            .expect("expected http.client.request.duration metric");
+        let hist = metric
+            .data
+            .as_any()
+            .downcast_ref::<Histogram<f64>>()
+            .expect("expected Histogram<f64>");
+        assert_eq!(hist.data_points.len(), 3);
+
+        let has_point =
+            |rule: &str, method: &str, outcome: &str, error_type: Option<&str>| {
+                hist.data_points.iter().any(|dp| {
+                    let err_matches = match error_type {
+                        Some(expected) => dp.attributes.iter().any(|kv| {
+                            kv.key.as_str() == "error.type" && kv.value.as_str() == expected
+                        }),
+                        None => !dp
+                            .attributes
+                            .iter()
+                            .any(|kv| kv.key.as_str() == "error.type"),
+                    };
+                    dp.count == 1
+                        && err_matches
+                        && dp
+                            .attributes
+                            .iter()
+                            .any(|kv| kv.key.as_str() == "rule" && kv.value.as_str() == rule)
+                        && dp.attributes.iter().any(|kv| {
+                            kv.key.as_str() == "service" && kv.value.as_str() == "orders-svc"
+                        })
+                        && dp.attributes.iter().any(|kv| {
+                            kv.key.as_str() == "http.request.method" && kv.value.as_str() == method
+                        })
+                        && dp
+                            .attributes
+                            .iter()
+                            .any(|kv| kv.key.as_str() == "outcome" && kv.value.as_str() == outcome)
+                })
+            };
+        assert!(has_point("orders-create", "POST", "succeeded", None));
+        assert!(has_point("orders-fail", "GET", "failed", Some("connect")));
+        assert!(has_point(
+            "orders-slow",
+            "DELETE",
+            "failed",
+            Some("timeout")
+        ));
     }
 }

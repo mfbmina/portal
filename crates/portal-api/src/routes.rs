@@ -1,5 +1,6 @@
 //! HTTP routes, proxy dispatch, and bounded error responses for `portal-api`.
 
+use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,13 +18,13 @@ use portal_adapters::http_forwarder::{BodyError, ProxyBody};
 use portal_core::gateway::GatewayService;
 use portal_core::gateway::model::{GatewayError, HttpMethod, IncomingRequest};
 use portal_core::gateway::ports::GatewayDeps;
+use portal_runtime::http_telemetry::{ErrorCause, HttpTelemetryLayer, RuleLabel};
 use portal_runtime::readiness::Readiness;
 use serde::Serialize;
 use tower::ServiceBuilder;
 use tower::limit::ConcurrencyLimitLayer;
 use tower::load_shed::LoadShedLayer;
 use tower_http::timeout::TimeoutLayer;
-use tower_http::trace::TraceLayer;
 
 const OPENAPI_YAML: &str = include_str!("../openapi.yml");
 
@@ -55,24 +56,28 @@ pub fn router<D: GatewayDeps<ProxyBody> + 'static>(
         .route("/openapi.yml", get(openapi_spec))
         .fallback(proxy_request::<D>)
         .with_state(gateway)
-        // Concurrency shed + request timeout sit inside TraceLayer so rejected
-        // and timed-out requests are still captured by traces, logs, and RED metrics.
+        // Concurrency shed + request timeout sit on the API routes only (never probes)
+        // and inside HttpTelemetryLayer so rejected and timed-out requests are captured.
         .layer(protection_layers)
         .layer(TimeoutLayer::with_status_code(
             StatusCode::GATEWAY_TIMEOUT,
             request_timeout,
-        ))
-        .layer(TraceLayer::new_for_http());
+        ));
 
     api.merge(portal_runtime::probes::router(readiness))
+        .layer(HttpTelemetryLayer::new())
 }
 
-async fn openapi_spec() -> impl IntoResponse {
-    (
+async fn openapi_spec() -> Response {
+    let mut resp = (
         StatusCode::OK,
         [(CONTENT_TYPE, "application/yaml; charset=utf-8")],
         OPENAPI_YAML,
     )
+        .into_response();
+    resp.extensions_mut()
+        .insert(RuleLabel(Cow::Borrowed("openapi")));
+    resp
 }
 
 async fn proxy_request<D: GatewayDeps<ProxyBody> + 'static>(
@@ -125,10 +130,16 @@ async fn proxy_request<D: GatewayDeps<ProxyBody> + 'static>(
             .boxed_unsync(),
     };
 
-    match gateway.forward_request(incoming).await {
-        Ok(resp) => build_client_response(resp),
+    let outcome = gateway.forward_request_with_rule(incoming).await;
+    let mut resp = match outcome.result {
+        Ok(upstream) => build_client_response(upstream),
         Err(err) => map_gateway_error(err),
+    };
+    if let Some(rule_name) = outcome.rule_name {
+        resp.extensions_mut()
+            .insert(RuleLabel(Cow::Owned(rule_name)));
     }
+    resp
 }
 
 fn parse_http_method(method: &Method) -> Option<HttpMethod> {
@@ -179,11 +190,15 @@ fn map_gateway_error(err: GatewayError) -> Response {
             )
         }
         GatewayError::BadGateway(cause) => {
-            tracing::warn!(%cause, "upstream request failed");
-            error_response(StatusCode::BAD_GATEWAY, "bad_gateway", None)
+            let mut resp = error_response(StatusCode::BAD_GATEWAY, "bad_gateway", None);
+            resp.extensions_mut().insert(ErrorCause(cause));
+            resp
         }
         GatewayError::GatewayTimeout => {
-            error_response(StatusCode::GATEWAY_TIMEOUT, "gateway_timeout", None)
+            let mut resp = error_response(StatusCode::GATEWAY_TIMEOUT, "gateway_timeout", None);
+            resp.extensions_mut()
+                .insert(ErrorCause("upstream_timeout".to_owned()));
+            resp
         }
     }
 }

@@ -437,6 +437,16 @@ pub struct UpstreamResponse<B> {
     pub body: B,
 }
 
+/// Result of [`super::GatewayService::forward_request_with_rule`], carrying the
+/// matched rule name (when routing succeeded) alongside the forwarding result.
+#[derive(Debug)]
+pub struct ForwardedOutcome<B> {
+    /// Matched rule name when a routing rule matched, or `None` on pre-match errors.
+    pub rule_name: Option<String>,
+    /// Upstream response or gateway forwarding error.
+    pub result: Result<UpstreamResponse<B>, GatewayError>,
+}
+
 /// Typed gateway forwarding errors mapped to bounded HTTP responses at the API edge.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GatewayError {
