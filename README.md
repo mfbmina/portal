@@ -1,30 +1,188 @@
 # portal
 
-The only gateway for API and MCP.
+![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
+![Rust: 1.86+](https://img.shields.io/badge/rust-1.86%2B-orange.svg)
+![Unsafe: Forbidden](https://img.shields.io/badge/unsafe__code-forbid-brightgreen.svg)
 
-## Workspace layout
+A fast, DB-less, declarative HTTP API gateway written in pure Rust.
 
-- `crates/portal-core` — pure domain logic, shared ports (`Clock`, `RouteConfigSource`, `UpstreamForwarder`), `RoutingTable`, `GatewayService`, domain `Error`, and `testing` fakes (`FixedClock`). Zero I/O dependencies.
-- `crates/portal-adapters` — driven adapters implementing `portal-core` ports (`clock`, `YamlRouteConfigSource`, `HyperForwarder`).
-- `crates/portal-runtime` — shared binary spine (`run()`, `RuntimeConfig`, OpenTelemetry init, off-request-path `/healthz` & `/readyz` probes, `http::bind`, `shutdown::signal`).
-- `crates/portal-api` — DB-less Axum HTTP gateway binary, `SERVICE_*` env config (`SERVICE_GATEWAY__CONFIG_PATH`), `openapi.yml` served at `/openapi.yml`, and composition root (see [ADR-0004](docs/adr/0004-dbless-declarative-yaml-gateway.md)).
+`portal` compiles a YAML routing manifest at boot, validates every route before opening a socket, and streams traffic concurrently to upstream services with built-in load balancing, WebSocket/HTTP/2 upgrades, load shedding, and OpenTelemetry observability—packaged in a minimal distroless container.
 
-## Routing rules
+---
 
-Routing is configured declaratively via a YAML manifest (see [portal.yaml](portal.yaml) and the canonical [Routing Rules Reference](docs/rules.md)).
+## Why `portal`?
 
-## Local development
+- **Zero external state**: DB-less declarative YAML configuration ([ADR-0004](docs/adr/0004-dbless-declarative-yaml-gateway.md))—no control-plane database required.
+- **Fail-fast boot**: Invalid schemas, dangling service references, reserved probe overrides, or ambiguous rules abort startup before serving traffic.
+- **Memory-safe & TLS-native**: Built in Rust (2024 edition) with `#![forbid(unsafe_code)]` workspace-wide and `rustls` (`aws-lc-rs`)—no OpenSSL dependency.
+- **Production-ready defaults**: Enforced timeout ladders, bounded concurrency load shedding (`503`), off-request-path `/readyz` probes, and native OpenTelemetry traces, RED metrics, and JSON logs.
+
+---
+
+## Architecture
+
+```text
+                         ┌───────────────────────────────────────────┐
+                         │                portal-api                 │
+  Client ──► :8000 ──────┤  TimeoutLayer ──► ConcurrencyLimit (503)  │
+             │           │        │                                  │
+             │           │        ▼                                  │
+             ├─ /healthz │  GatewayService (portal-core)             │
+             ├─ /readyz  │    └─ RoutingTable (host/path/method/hdr) │
+             └─ /openapi │        │                                  │
+                         │        ▼                                  │
+                         │  HyperForwarder (portal-adapters)         ├──► Upstream A (weight)
+                         │    └─ Pool + Load Balancer + Upgrades     ├──► Upstream B (weight)
+                         └───────────────────────────────────────────┘
+```
+
+### Workspace Layout
+
+- [`crates/portal-core`](crates/portal-core) — Pure domain logic (`RoutingTable`, `GatewayService`), shared ports (`Clock`, `RouteConfigSource`, `UpstreamForwarder`), typed `Error`, and `testing` fakes. Zero I/O dependencies.
+- [`crates/portal-adapters`](crates/portal-adapters) — Driven adapters implementing core ports (`YamlRouteConfigSource`, `HyperForwarder`, `SystemClock`).
+- [`crates/portal-runtime`](crates/portal-runtime) — Shared binary spine (`run()`, `RuntimeConfig`, OpenTelemetry setup, off-request-path `/healthz` & `/readyz` probes, graceful `SIGTERM` shutdown).
+- [`crates/portal-api`](crates/portal-api) — DB-less Axum HTTP gateway binary, `SERVICE_*` environment configuration, `/openapi.yml` contract endpoint, and composition root.
+
+---
+
+## Features
+
+### Routing & Request Rewriting
+- **Multi-dimensional matching**: Match incoming requests by `hosts`, `paths`, `methods`, and `headers` using `exact` or auto-anchored `regex` matchers.
+- **Deterministic precedence**: Explicit `u32` `priority` or automatic specificity-based point scoring (with YAML declaration order as tie-breaker).
+- **Path & method rewriting**: Override upstream `target.method` and `target.path` with regex capture expansion (`$1`, `${name}`), while preserving query parameters.
+- **Spec-compliant errors**: Returns structured JSON errors for `404 route_not_found`, `405 method_not_allowed` (with `Allow` header), `502 bad_gateway`, `503` load shedding, and `504 gateway_timeout`.
+
+### Load Balancing
+- **Weighted multi-target services**: Distribute traffic across multiple upstream `targets` with configurable weights (`1..=65535`).
+- **Built-in algorithms**: `round_robin` (default), `least_requests`, and `random`.
+
+### Streaming & Protocol Upgrades
+- **Zero-copy streaming**: Streams request and response bodies concurrently via Hyper without buffering payloads in memory.
+- **Protocol upgrades**: Supports HTTP/1.1 WebSocket upgrades and HTTP/2 Extended CONNECT (RFC 8441), configurable per service and overridable per rule (`upgrades: ["websocket"]`).
+
+### Resilience & Protection
+- **Strict timeout ladder**: Enforces `0 < upstream_connect_timeout_ms < upstream_timeout_ms < request_timeout_ms` at boot, plus `upgrade_idle_timeout_ms` for upgraded tunnels.
+- **Load shedding**: Caps in-flight requests (`max_concurrent_requests`) and active upgraded tunnels (`max_concurrent_upgrades`), shedding excess traffic fast with `503`.
+- **Connection pooling**: Configurable idle connection pool per upstream host (`upstream_pool_max_idle_per_host`).
+- **Graceful shutdown**: Drains in-flight connections cleanly on `SIGTERM` / `SIGINT`.
+
+### Observability & Operations
+- **OpenTelemetry native**: Traces, RED metrics, and trace-correlated JSON logs exported over OTLP gRPC (`OTEL_EXPORTER_OTLP_ENDPOINT`), with toggleable per-request HTTP telemetry (`SERVICE_GATEWAY__HTTP_TELEMETRY_ENABLED`).
+- **Kubernetes-friendly probes**: `/healthz` for liveness and an off-request-path background-evaluated `/readyz` probe that checks gateway configuration readiness (never individual upstream backends) and emits bounded `error` discriminators on `503`.
+- **OpenAPI contract**: Serves the gateway's OpenAPI 3.1 specification at `GET /openapi.yml`.
+
+---
+
+## Quick Start
+
+### 1. Define a Routing Manifest
+
+Create a [`portal.yaml`](portal.yaml) file (see [Routing Rules Reference](docs/rules.md) for the full schema):
+
+```yaml
+services:
+  - name: echo
+    url: http://127.0.0.1:9002
+
+rules:
+  - name: echo-all
+    paths:
+      - exact: "*"
+    methods:
+      - "*"
+    service: echo
+```
+
+### 2. Run with Cargo
 
 ```bash
-just up           # Start local dev stack via docker compose
+# Optional: copy sample environment defaults
+cp .env.sample .env
+
+# Run the gateway
+SERVICE_GATEWAY__CONFIG_PATH=portal.yaml cargo run --release --bin portal-api
+```
+
+Or build and run via the included distroless [`Dockerfile`](Dockerfile):
+
+```bash
+docker build -t portal-api .
+docker run --rm -p 8000:8000 \
+  -v "$(pwd)/portal.yaml:/etc/portal/portal.yaml:ro" \
+  -e SERVICE_GATEWAY__CONFIG_PATH=/etc/portal/portal.yaml \
+  portal-api
+```
+
+### 3. Verify Endpoints
+
+```bash
+curl -s http://127.0.0.1:8000/healthz
+curl -s http://127.0.0.1:8000/readyz
+curl -s http://127.0.0.1:8000/openapi.yml
+```
+
+### Key Configuration (`SERVICE_*`)
+
+See [`.env.sample`](.env.sample) for defaults:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `SERVICE_HTTP__HOST` / `PORT` | `0.0.0.0` / `8000` | Listener bind address and port |
+| `SERVICE_GATEWAY__CONFIG_PATH` | `portal.yaml` | Path to the declarative YAML manifest |
+| `SERVICE_GATEWAY__UPSTREAM_CONNECT_TIMEOUT_MS` | `2000` | Upstream TCP connect timeout (ms) |
+| `SERVICE_GATEWAY__UPSTREAM_TIMEOUT_MS` | `15000` | Upstream response-header timeout (ms) |
+| `SERVICE_GATEWAY__REQUEST_TIMEOUT_MS` | `30000` | Outer gateway request timeout (ms) |
+| `SERVICE_GATEWAY__MAX_CONCURRENT_REQUESTS` | `1024` | Max in-flight requests before `503` load shedding |
+| `SERVICE_GATEWAY__UPSTREAM_POOL_MAX_IDLE_PER_HOST` | `256` | Max idle pooled connections per upstream host |
+| `SERVICE_GATEWAY__UPGRADE_IDLE_TIMEOUT_MS` | `60000` | Idle timeout for upgraded L7 tunnels (ms) |
+| `SERVICE_GATEWAY__MAX_CONCURRENT_UPGRADES` | `1024` | Max active upgraded tunnels before `503` |
+| `SERVICE_GATEWAY__HTTP_TELEMETRY_ENABLED` | `true` | Toggle per-request spans, RED metrics, and access logs |
+
+---
+
+## Benchmarks
+
+`portal` includes a reproducible Docker-based benchmark suite in [`benchmarks/`](benchmarks/README.md) comparing **`portal`** side-by-side against **`Kong 3.9`**, **`Traefik v3.3`**, and **`Envoy v1.32`**.
+
+### Methodology
+
+- **Fair resource caps**: Every gateway runs DB-less inside Docker with identical limits (`2.0` vCPU, `512 MiB` RAM) in [`benchmarks/docker-compose.yml`](benchmarks/docker-compose.yml), proxying to a shared `nginx:1.27-alpine` echo upstream.
+- **Two complementary load profiles** via `oha` ([`benchmarks/scripts/compare.sh`](benchmarks/scripts/compare.sh)):
+  1. **Max throughput (closed-loop)**: Fixed concurrency (`128` connections by default, after a 5s warmup) measuring peak requests/sec.
+  2. **Tail latency (open-loop)**: Fixed request rate (`-q 5000` req/s by default) measuring p50/p95/p99 latency without coordinated omission.
+- **Live resource sampling**: Polls `docker stats` during each run to report average CPU %, peak CPU %, and memory usage.
+- **Soak & stress verification (`k6`)**: Sustained steady-state load tests, step-up RPS ramps (`1k -> 20k -> 2k`), `503` load-shedding verification, and `504` upstream timeout verification.
+
+### Run the Comparison
+
+```bash
+cd benchmarks
+./scripts/compare.sh
+
+# Optional overrides:
+DURATION=60s CONNECTIONS=256 FIXED_RPS=10000 ./scripts/compare.sh
+```
+
+> **Note:** On macOS, Docker Desktop runs containers inside a Linux VM, so absolute RPS reflects VM overhead while relative comparisons remain directional. Run on a bare-metal Linux host for production-grade numbers.
+
+---
+
+## Development
+
+```bash
+just up           # Start local dev stack (Jaeger) via docker compose
 just gates        # Format check, clippy (-D warnings), unit/doc tests, cargo-deny
 just integration  # Run workspace integration tests
 just down         # Stop local dev stack
 ```
 
-## HTTP endpoints
+- Architecture rules: [ARCHITECTURE.md](ARCHITECTURE.md)
+- AI & contributor workflow: [AGENTS.md](AGENTS.md)
+- Routing specification: [docs/rules.md](docs/rules.md)
 
-- `GET /healthz` — liveness probe (`application/json`)
-- `GET /readyz` — off-request-path readiness probe (`application/json`, bounded `error` discriminator on 503)
-- `GET /openapi.yml` — OpenAPI 3.1 contract
-- `ANY /*` — streams matched requests to the configured upstream service (404 `route_not_found`, 405 `method_not_allowed`, 502 `bad_gateway`, 504 `gateway_timeout`)
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).
