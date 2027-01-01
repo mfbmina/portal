@@ -6,53 +6,52 @@ use config::ConfigError;
 use portal_runtime::config::RuntimeConfig;
 use serde::Deserialize;
 
+/// Unified data-plane timeout defaults in milliseconds (`SERVICE_GATEWAY__TIMEOUTS__*`).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct TimeoutSettings {
+    /// Upstream TCP/TLS connect timeout in milliseconds.
+    pub connect: u64,
+    /// Upstream response-header (TTFB) timeout in milliseconds.
+    pub request: u64,
+    /// Post-header stream/tunnel inactivity timeout in milliseconds (default: 30,000 ms = 30s).
+    pub idle: u64,
+}
+
+impl TimeoutSettings {
+    /// Returns the connect timeout as a [`Duration`].
+    #[must_use]
+    pub const fn connect(&self) -> Duration {
+        Duration::from_millis(self.connect)
+    }
+
+    /// Returns the request (response-header) timeout as a [`Duration`].
+    #[must_use]
+    pub const fn request(&self) -> Duration {
+        Duration::from_millis(self.request)
+    }
+
+    /// Returns the idle inactivity timeout as a [`Duration`].
+    #[must_use]
+    pub const fn idle(&self) -> Duration {
+        Duration::from_millis(self.idle)
+    }
+}
+
 /// Gateway process settings (`SERVICE_GATEWAY__*`).
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct GatewaySettings {
     /// Filesystem path to the declarative YAML routing manifest.
     pub config_path: String,
-    /// Upstream TCP connect timeout in milliseconds.
-    pub upstream_connect_timeout_ms: u64,
-    /// Upstream response-header timeout in milliseconds.
-    pub upstream_timeout_ms: u64,
-    /// Outer gateway request timeout in milliseconds.
-    pub request_timeout_ms: u64,
+    /// Unified connect, request, and idle timeouts (in milliseconds).
+    pub timeouts: TimeoutSettings,
     /// Maximum concurrent in-flight proxied requests before shedding load with 503.
     pub max_concurrent_requests: usize,
     /// Maximum idle HTTP connections retained per upstream host.
     pub upstream_pool_max_idle_per_host: usize,
-    /// Idle timeout for upgraded L7 tunnels (e.g. WebSockets) in milliseconds.
-    pub upgrade_idle_timeout_ms: u64,
     /// Maximum concurrent active upgraded L7 tunnels before shedding with 503.
     pub max_concurrent_upgrades: usize,
     /// Enables per-request HTTP telemetry (spans, RED metrics, and access logs).
     pub http_telemetry_enabled: bool,
-}
-
-impl GatewaySettings {
-    /// Returns the upstream connect timeout as a [`Duration`].
-    #[must_use]
-    pub const fn upstream_connect_timeout(&self) -> Duration {
-        Duration::from_millis(self.upstream_connect_timeout_ms)
-    }
-
-    /// Returns the upstream response-header timeout as a [`Duration`].
-    #[must_use]
-    pub const fn upstream_timeout(&self) -> Duration {
-        Duration::from_millis(self.upstream_timeout_ms)
-    }
-
-    /// Returns the outer gateway request timeout as a [`Duration`].
-    #[must_use]
-    pub const fn request_timeout(&self) -> Duration {
-        Duration::from_millis(self.request_timeout_ms)
-    }
-
-    /// Returns the idle timeout for upgraded L7 tunnels as a [`Duration`].
-    #[must_use]
-    pub const fn upgrade_idle_timeout(&self) -> Duration {
-        Duration::from_millis(self.upgrade_idle_timeout_ms)
-    }
 }
 
 /// Complete configuration for `portal-api`, flattening [`RuntimeConfig`].
@@ -97,14 +96,16 @@ impl ApiConfig {
     /// Returns [`ConfigError::Message`] when any bound or ordering invariant is violated.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let g = &self.gateway;
-        if g.upstream_connect_timeout_ms == 0
-            || g.upstream_connect_timeout_ms >= g.upstream_timeout_ms
-            || g.upstream_timeout_ms >= g.request_timeout_ms
-        {
+        if g.timeouts.connect == 0 || g.timeouts.connect >= g.timeouts.request {
             return Err(ConfigError::Message(format!(
-                "invalid timeout ladder: require 0 < upstream_connect_timeout_ms ({}) < upstream_timeout_ms ({}) < request_timeout_ms ({})",
-                g.upstream_connect_timeout_ms, g.upstream_timeout_ms, g.request_timeout_ms
+                "invalid timeout ladder: require 0 < timeouts.connect ({}) < timeouts.request ({})",
+                g.timeouts.connect, g.timeouts.request
             )));
+        }
+        if g.timeouts.idle == 0 {
+            return Err(ConfigError::Message(
+                "timeouts.idle must be greater than 0".into(),
+            ));
         }
         if g.max_concurrent_requests == 0 {
             return Err(ConfigError::Message(
@@ -114,11 +115,6 @@ impl ApiConfig {
         if g.upstream_pool_max_idle_per_host == 0 {
             return Err(ConfigError::Message(
                 "upstream_pool_max_idle_per_host must be greater than 0".into(),
-            ));
-        }
-        if g.upgrade_idle_timeout_ms == 0 {
-            return Err(ConfigError::Message(
-                "upgrade_idle_timeout_ms must be greater than 0".into(),
             ));
         }
         if g.max_concurrent_upgrades == 0 {
@@ -134,12 +130,11 @@ impl ApiConfig {
     ) -> Result<config::ConfigBuilder<config::builder::DefaultState>, ConfigError> {
         builder
             .set_default("gateway.config_path", "portal.yaml")?
-            .set_default("gateway.upstream_connect_timeout_ms", 2_000_i64)?
-            .set_default("gateway.upstream_timeout_ms", 15_000_i64)?
-            .set_default("gateway.request_timeout_ms", 30_000_i64)?
+            .set_default("gateway.timeouts.connect", 2_000_i64)?
+            .set_default("gateway.timeouts.request", 15_000_i64)?
+            .set_default("gateway.timeouts.idle", 30_000_i64)?
             .set_default("gateway.max_concurrent_requests", 1_024_i64)?
             .set_default("gateway.upstream_pool_max_idle_per_host", 256_i64)?
-            .set_default("gateway.upgrade_idle_timeout_ms", 60_000_i64)?
             .set_default("gateway.max_concurrent_upgrades", 1_024_i64)?
             .set_default("gateway.http_telemetry_enabled", true)
     }
@@ -157,12 +152,11 @@ mod tests {
         assert_eq!(cfg.runtime.http.host, "0.0.0.0");
         assert_eq!(cfg.runtime.http.port, 8000);
         assert_eq!(cfg.gateway.config_path, "portal.yaml");
-        assert_eq!(cfg.gateway.upstream_connect_timeout_ms, 2_000);
-        assert_eq!(cfg.gateway.upstream_timeout_ms, 15_000);
-        assert_eq!(cfg.gateway.request_timeout_ms, 30_000);
+        assert_eq!(cfg.gateway.timeouts.connect, 2_000);
+        assert_eq!(cfg.gateway.timeouts.request, 15_000);
+        assert_eq!(cfg.gateway.timeouts.idle, 30_000);
         assert_eq!(cfg.gateway.max_concurrent_requests, 1_024);
         assert_eq!(cfg.gateway.upstream_pool_max_idle_per_host, 256);
-        assert_eq!(cfg.gateway.upgrade_idle_timeout_ms, 60_000);
         assert_eq!(cfg.gateway.max_concurrent_upgrades, 1_024);
         assert!(cfg.gateway.http_telemetry_enabled);
     }
@@ -170,7 +164,7 @@ mod tests {
     #[test]
     fn rejects_inverted_timeout_ladder_and_zero_concurrency() {
         let mut cfg = ApiConfig::defaults().unwrap();
-        cfg.gateway.upstream_connect_timeout_ms = 20_000;
+        cfg.gateway.timeouts.connect = 20_000;
         assert!(cfg.validate().is_err());
 
         let mut cfg2 = ApiConfig::defaults().unwrap();
@@ -182,7 +176,7 @@ mod tests {
         assert!(cfg3.validate().is_err());
 
         let mut cfg4 = ApiConfig::defaults().unwrap();
-        cfg4.gateway.upgrade_idle_timeout_ms = 0;
+        cfg4.gateway.timeouts.idle = 0;
         assert!(cfg4.validate().is_err());
 
         let mut cfg5 = ApiConfig::defaults().unwrap();
