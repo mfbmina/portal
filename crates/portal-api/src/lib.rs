@@ -81,9 +81,10 @@ async fn boot(cfg: ApiConfig) -> Result<(), Error> {
         "loaded gateway routing table"
     );
 
-    let forwarder = HyperForwarder::new(
+    let forwarder = HyperForwarder::with_pool_max_idle_per_host(
         cfg.gateway.upstream_connect_timeout(),
         cfg.gateway.upstream_timeout(),
+        cfg.gateway.upstream_pool_max_idle_per_host,
     )?;
     let gateway = Arc::new(GatewayService::new(routing_table, ApiDeps { forwarder }));
 

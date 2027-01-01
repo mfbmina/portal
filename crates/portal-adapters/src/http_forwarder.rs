@@ -48,6 +48,8 @@ pub struct HyperForwarder {
     request_duration: Histogram<f64>,
 }
 
+const DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 256;
+
 impl HyperForwarder {
     /// Builds a connection-pooled HTTP/HTTPS forwarder with explicit connect and request timeouts.
     ///
@@ -58,8 +60,30 @@ impl HyperForwarder {
         connect_timeout: Duration,
         upstream_timeout: Duration,
     ) -> Result<Self, AdapterError> {
+        Self::with_pool_max_idle_per_host(
+            connect_timeout,
+            upstream_timeout,
+            DEFAULT_POOL_MAX_IDLE_PER_HOST,
+        )
+    }
+
+    /// Builds a connection-pooled HTTP/HTTPS forwarder with an explicit per-host idle pool size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdapterError::Config`] if the platform TLS root store cannot be loaded.
+    pub fn with_pool_max_idle_per_host(
+        connect_timeout: Duration,
+        upstream_timeout: Duration,
+        pool_max_idle_per_host: usize,
+    ) -> Result<Self, AdapterError> {
         let meter = opentelemetry::global::meter("portal");
-        Self::with_meter(&meter, connect_timeout, upstream_timeout)
+        Self::with_meter_and_pool(
+            &meter,
+            connect_timeout,
+            upstream_timeout,
+            pool_max_idle_per_host,
+        )
     }
 
     /// Builds a forwarder recording client RED metrics on the given OpenTelemetry [`Meter`].
@@ -71,6 +95,25 @@ impl HyperForwarder {
         meter: &Meter,
         connect_timeout: Duration,
         upstream_timeout: Duration,
+    ) -> Result<Self, AdapterError> {
+        Self::with_meter_and_pool(
+            meter,
+            connect_timeout,
+            upstream_timeout,
+            DEFAULT_POOL_MAX_IDLE_PER_HOST,
+        )
+    }
+
+    /// Builds a forwarder with an explicit [`Meter`] and per-host idle connection pool size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdapterError::Config`] if the platform TLS root store cannot be loaded.
+    pub fn with_meter_and_pool(
+        meter: &Meter,
+        connect_timeout: Duration,
+        upstream_timeout: Duration,
+        pool_max_idle_per_host: usize,
     ) -> Result<Self, AdapterError> {
         let mut http = HttpConnector::new();
         http.enforce_http(false);
@@ -89,7 +132,7 @@ impl HyperForwarder {
         let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(32)
+            .pool_max_idle_per_host(pool_max_idle_per_host)
             .build(https);
         let request_duration = meter
             .f64_histogram("http.client.request.duration")
@@ -795,5 +838,15 @@ mod tests {
             "failed",
             Some("timeout")
         ));
+    }
+
+    #[test]
+    fn with_pool_max_idle_per_host_builds_client() {
+        let forwarder = HyperForwarder::with_pool_max_idle_per_host(
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            256,
+        );
+        assert!(forwarder.is_ok());
     }
 }
