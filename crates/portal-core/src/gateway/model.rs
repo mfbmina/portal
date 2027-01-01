@@ -296,6 +296,98 @@ pub enum RouteMatchError {
     },
 }
 
+/// Incoming HTTP request handed from the transport edge into `GatewayService`.
+#[derive(Debug)]
+pub struct IncomingRequest<B> {
+    /// Request path without query string.
+    pub path: String,
+    /// Incoming raw query string without leading `?`.
+    pub raw_query: Option<String>,
+    /// Incoming HTTP method.
+    pub method: HttpMethod,
+    /// Raw request headers as `(name, value)` pairs.
+    pub headers: Vec<(String, String)>,
+    /// Client IP address if known from the peer socket.
+    pub client_ip: Option<String>,
+    /// Incoming `Host` header value if present.
+    pub original_host: Option<String>,
+    /// Incoming scheme (`"http"` or `"https"`).
+    pub original_proto: Option<String>,
+    /// Opaque streaming request body.
+    pub body: B,
+}
+
+/// Outbound HTTP request built by `GatewayService` for an [`UpstreamForwarder`](super::ports::UpstreamForwarder).
+#[derive(Debug)]
+pub struct UpstreamRequest<B> {
+    /// Matched rule name (bounded label for telemetry).
+    pub rule_name: String,
+    /// Matched service name (bounded label for telemetry).
+    pub service_name: String,
+    /// Outbound HTTP method (after `target.method` override).
+    pub method: HttpMethod,
+    /// Upstream base URL.
+    pub upstream_base_url: UpstreamBaseUrl,
+    /// Outbound path (after `target.path` override and `service.url` base path join).
+    pub upstream_path: String,
+    /// Preserved raw query string without leading `?`.
+    pub raw_query: Option<String>,
+    /// Incoming request headers to sanitize and forward.
+    pub headers: Vec<(String, String)>,
+    /// Client IP address for `X-Forwarded-For`.
+    pub client_ip: Option<String>,
+    /// Original `Host` for `X-Forwarded-Host`.
+    pub original_host: Option<String>,
+    /// Original scheme for `X-Forwarded-Proto`.
+    pub original_proto: Option<String>,
+    /// Opaque streaming request body.
+    pub body: B,
+}
+
+/// Upstream HTTP response returned by an [`UpstreamForwarder`](super::ports::UpstreamForwarder).
+#[derive(Debug)]
+pub struct UpstreamResponse<B> {
+    /// HTTP status code returned by the upstream service.
+    pub status: u16,
+    /// Upstream response headers (hop-by-hop headers already stripped by adapter).
+    pub headers: Vec<(String, String)>,
+    /// Opaque streaming response body.
+    pub body: B,
+}
+
+/// Typed gateway forwarding errors mapped to bounded HTTP responses at the API edge.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GatewayError {
+    /// Incoming request failed domain validation (e.g. unsafe path).
+    #[error("bad request")]
+    BadRequest,
+    /// No routing rule matched the request path.
+    #[error("route not found")]
+    NotFound,
+    /// Exact path matched, but the HTTP method is not allowed.
+    #[error("method not allowed")]
+    MethodNotAllowed {
+        /// Permitted HTTP methods for RFC 9110 `Allow` header.
+        allow: Vec<HttpMethod>,
+    },
+    /// Upstream connection or transport failed.
+    #[error("bad gateway: {0}")]
+    BadGateway(String),
+    /// Upstream connection or response timed out.
+    #[error("gateway timeout")]
+    GatewayTimeout,
+}
+
+impl From<RouteMatchError> for GatewayError {
+    fn from(err: RouteMatchError) -> Self {
+        match err {
+            RouteMatchError::BadRequest => Self::BadRequest,
+            RouteMatchError::NotFound => Self::NotFound,
+            RouteMatchError::MethodNotAllowed { allow } => Self::MethodNotAllowed { allow },
+        }
+    }
+}
+
 /// Validates a literal HTTP path against control chars, query/fragment injection,
 /// authority confusion, and encoded/matrix path traversal sequences.
 ///

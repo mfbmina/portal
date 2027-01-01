@@ -22,12 +22,18 @@ all = { level = "warn", priority = -1 }
 [workspace.dependencies]
 async-trait = "0.1"
 axum = "0.8"
+bytes = "1"
 config = { version = "0.15", default-features = false }
 http = "1"
+http-body = "1"
 http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "rustls-native-certs", "tls12"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 opentelemetry = "0.28"
 opentelemetry-otlp = { version = "0.28", features = ["grpc-tonic", "metrics", "trace"] }
 opentelemetry_sdk = { version = "0.28", features = ["rt-tokio", "metrics", "trace"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "3.2"
 serde_json = "1"

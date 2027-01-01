@@ -3,6 +3,7 @@
 //! Depends only on `portal-core`.
 
 pub mod clock;
+pub mod http_forwarder;
 pub mod instrument;
 pub mod yaml_routes;
 
