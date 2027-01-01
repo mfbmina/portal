@@ -17,10 +17,10 @@ flush.
 Not one of those failures produced an error message. Each service looked instrumented, had a
 collector pointed at it, and shipped a dashboard nobody could explain.
 
-So this service takes telemetry from `opentelemetry` via one shared setup (`portal::init` at the
-top of `run()`, one `.layer(...)` on the finished router, and `portal::db` instrumentation per
-driven adapter). Correctness lives in one tested place rather than in a comment asking the next
-author to remember.
+So this service takes telemetry from `opentelemetry` via one shared setup in `portal-runtime`
+(`telemetry::init` at the top of `run()`, `HttpTelemetryLayer` as the outermost `.layer(...)` on
+the finished router, and outbound client instrumentation in `portal-adapters`). Correctness lives
+in one tested place rather than in a comment asking the next author to remember.
 
 Note what is now **absent**: there is no `observability.rs` in this repository, and no
 `tracing_subscriber` registry built outside a test. One reappearing is a finding, not a
@@ -40,15 +40,27 @@ refactor.
 
 ## Consequences
 
-- Configuration comes from the standard `OTEL_*` environment (endpoint, sampling, TLS), so a
-  `SERVICE_OTEL__*` block would be dead config that silently does nothing.
-- The telemetry guard flushes on drop with no explicit `shutdown()` call, ensuring spans from
-  failed start-ups are still delivered.
-- The RED histogram's label set is fixed and bounded, preventing accidental high-cardinality
-  regressions from route-level changes.
+- **Traces, metrics, and logs over OTLP gRPC**: when `OTEL_EXPORTER_OTLP_ENDPOINT` is set,
+  `telemetry::init` builds `SdkTracerProvider`, `SdkMeterProvider`, and `SdkLoggerProvider`
+  (via `opentelemetry-appender-tracing` with `experimental_use_tracing_span_context` and
+  exporter/transport target suppression), sharing a `Resource` with `service.name`,
+  `service.version`, and `deployment.environment.name`. Configuration for endpoint, sampling, and
+  TLS comes from standard `OTEL_*` environment variables.
+- **Customizable stdout logs with trace correlation**: stdout logs are emitted as single-line
+  JSON by default (`CorrelatedJsonFormat`, including RFC 3339 timestamps and active
+  `trace_id`/`span_id`) and can be customized via `SERVICE_LOG__FORMAT` (`json`, `pretty`,
+  `compact`), `SERVICE_LOG__LEVEL` (overridden by `RUST_LOG`), and `SERVICE_LOG__SPAN_EVENTS`.
+- **Flush on drop**: `TelemetryGuard` flushes tracer, meter, and logger providers on drop with no
+  explicit `shutdown()` call, ensuring spans and logs from failed start-ups are still delivered.
+- **Bounded RED metrics and single access log**: `HttpTelemetryLayer` extracts incoming W3C
+  `traceparent`/`tracestate`, creates `INFO` spans, records `http.server.request.duration`
+  aggregated by bounded `rule` (`http.client.request.duration` in `portal-adapters` aggregates
+  by `service` and `rule`), emits exactly one access log per incoming request, and excludes
+  `/healthz` and `/readyz` across all three signals.
 
-**Accepted ceiling**: this service tests that it *mounted* the telemetry middleware, log schema
-and database instrumentation correctly using `portal::testing::Recorder`. There is also no
-first-party runtime metric beyond process uptime — saturation, the fourth signal an operator
-wants, has to come from infrastructure collectors. Upgrade path: extract a dedicated internal
-telemetry crate if multiple repositories eventually share the exact same `portal` wrapper.
+**Accepted ceiling**: this service tests that it mounted the telemetry middleware, log schema,
+OTLP log bridge, and outbound forwarder instrumentation correctly using
+`portal_runtime::testing::Recorder`. There is also no first-party runtime metric beyond
+process uptime — saturation, the fourth signal an operator wants, has to come from
+infrastructure collectors. Upgrade path: extract a dedicated internal telemetry crate if multiple
+repositories eventually share the exact same runtime wrapper.
