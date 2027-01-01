@@ -385,3 +385,104 @@ rules:
     );
     assert_eq!(api_hits.load(Ordering::Relaxed), 1);
 }
+
+#[tokio::test]
+async fn distributes_weighted_round_robin_and_avoids_slow_least_requests_upstream() {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Empty};
+    use portal_core::gateway::model::{HttpMethod, UpstreamBaseUrl};
+    use portal_core::gateway::ports::UpstreamForwarder;
+
+    async fn send_get(fwd: &HyperForwarder, gw_addr: std::net::SocketAddr, path: &str) -> u16 {
+        fwd.forward(portal_core::gateway::model::UpstreamRequest {
+            rule_name: "test".into(),
+            service_name: "gw".into(),
+            method: HttpMethod::Get,
+            upstream_base_url: UpstreamBaseUrl::parse(&format!("http://{gw_addr}")).unwrap(),
+            upstream_path: path.into(),
+            raw_query: None,
+            headers: vec![],
+            client_ip: None,
+            original_host: None,
+            original_proto: None,
+            body: Empty::<Bytes>::new()
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+            allowed_upgrades: vec![],
+            requested_upgrade: None,
+        })
+        .await
+        .unwrap()
+        .status
+    }
+
+    let rr_a_hits = Arc::new(AtomicUsize::new(0));
+    let rr_b_hits = Arc::new(AtomicUsize::new(0));
+    let rr_a_addr = spawn_upstream("rr-a", rr_a_hits.clone(), Duration::ZERO).await;
+    let rr_b_addr = spawn_upstream("rr-b", rr_b_hits.clone(), Duration::ZERO).await;
+
+    let lr_fast_hits = Arc::new(AtomicUsize::new(0));
+    let lr_slow_hits = Arc::new(AtomicUsize::new(0));
+    let lr_fast_addr = spawn_upstream("lr-fast", lr_fast_hits.clone(), Duration::ZERO).await;
+    let lr_slow_addr =
+        spawn_upstream("lr-slow", lr_slow_hits.clone(), Duration::from_millis(120)).await;
+
+    let yaml = format!(
+        r#"
+services:
+  - name: rr-svc
+    balancer: round_robin
+    targets:
+      - url: http://{rr_a_addr}
+        weight: 200
+      - url: http://{rr_b_addr}
+        weight: 100
+  - name: lr-svc
+    balancer: least_requests
+    targets:
+      - url: http://{lr_fast_addr}
+        weight: 100
+      - url: http://{lr_slow_addr}
+        weight: 100
+rules:
+  - name: rr-route
+    paths:
+      - exact: /rr
+    service: rr-svc
+  - name: lr-route
+    paths:
+      - exact: /lr
+    service: lr-svc
+"#
+    );
+
+    let gw_addr = spawn_gateway(&yaml, Duration::from_secs(2), 64).await;
+    let fwd = HyperForwarder::new(Duration::from_secs(1), Duration::from_secs(2)).unwrap();
+
+    // 9 sequential requests to /rr with weights 200:100 -> 6 to rr-a, 3 to rr-b.
+    for _ in 0..9 {
+        assert_eq!(send_get(&fwd, gw_addr, "/rr").await, 200);
+    }
+    assert_eq!(rr_a_hits.load(Ordering::Relaxed), 6);
+    assert_eq!(rr_b_hits.load(Ordering::Relaxed), 3);
+
+    // Saturate the slow upstream with an initial pair of concurrent requests, then
+    // send 6 more requests once the fast upstream has drained while the slow one is still busy.
+    let mut initial = Vec::with_capacity(2);
+    for _ in 0..2 {
+        let fwd = fwd.clone();
+        initial.push(tokio::spawn(
+            async move { send_get(&fwd, gw_addr, "/lr").await },
+        ));
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    for _ in 0..6 {
+        assert_eq!(send_get(&fwd, gw_addr, "/lr").await, 200);
+    }
+    for h in initial {
+        assert_eq!(h.await.unwrap(), 200);
+    }
+    assert_eq!(lr_slow_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(lr_fast_hits.load(Ordering::Relaxed), 7);
+}
