@@ -95,6 +95,12 @@ async fn proxy_request<D: GatewayDeps<ProxyBody> + 'static>(
         .headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
+        .or_else(|| {
+            parts
+                .uri
+                .authority()
+                .map(axum::http::uri::Authority::as_str)
+        })
         .map(str::to_owned);
     let headers = parts
         .headers
@@ -371,5 +377,60 @@ mod tests {
         assert_eq!(resp.headers().get("x-custom").unwrap(), "val");
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&bytes[..], b"ok");
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_uri_authority_when_host_header_is_absent() {
+        use portal_core::gateway::model::HostPattern;
+
+        portal_runtime::testing::keep_callsites_live();
+        let mut headers = BTreeMap::new();
+        headers.insert("foo".into(), "bar".into());
+
+        let table = Arc::new(
+            RoutingTable::compile(GatewayConfig {
+                services: vec![ServiceTarget {
+                    name: "users".into(),
+                    url: UpstreamBaseUrl::parse("http://127.0.0.1:9001").unwrap(),
+                }],
+                rules: vec![RoutingRule {
+                    name: "google-users".into(),
+                    hosts: vec![HostPattern::Exact("google.com".into())],
+                    paths: vec![PathPattern::Exact("/legacy/users".into())],
+                    methods: vec![MethodPattern::Exact(HttpMethod::Get)],
+                    headers,
+                    service: "users".into(),
+                    target: TargetOverride::default(),
+                }],
+            })
+            .unwrap(),
+        );
+        let svc = Arc::new(GatewayService::new(
+            table,
+            TestDeps {
+                forwarder: FakeForwarder {
+                    mode: Mutex::new(Ok(())),
+                },
+            },
+        ));
+        let app = router(
+            svc,
+            Readiness::pinned(Verdict::Ready),
+            64,
+            Duration::from_secs(5),
+        );
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("http://google.com:8080/legacy/users")
+            .header("Foo", "bar")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("x-matched-rule").unwrap(),
+            "google-users"
+        );
     }
 }

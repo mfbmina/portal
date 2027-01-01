@@ -242,3 +242,72 @@ rules:
     statuses.sort_unstable();
     assert_eq!(statuses, [503, 504]);
 }
+
+#[tokio::test]
+async fn routes_by_host_and_case_insensitive_headers_in_declaration_order() {
+    let users_v2_hits = Arc::new(AtomicUsize::new(0));
+    let fallback_hits = Arc::new(AtomicUsize::new(0));
+    let users_v2_addr = spawn_upstream("users-v2", users_v2_hits.clone(), Duration::ZERO).await;
+    let fallback_addr = spawn_upstream("fallback", fallback_hits.clone(), Duration::ZERO).await;
+
+    let yaml = format!(
+        r#"
+services:
+  - name: users-v2
+    url: http://{users_v2_addr}
+  - name: fallback
+    url: http://{fallback_addr}
+rules:
+  - name: legacy-users-search
+    paths: [/legacy/users]
+    hosts: [google.com]
+    methods: [GET]
+    headers:
+      foo: bar
+    service: users-v2
+    target:
+      method: POST
+      path: /v2/users/search
+  - name: catch-all
+    service: fallback
+"#
+    );
+
+    let gw_addr = spawn_gateway(&yaml, Duration::from_secs(2), 64).await;
+
+    let send = |host: &str, hdr_name: &str, hdr_val: &str| {
+        let host = host.to_owned();
+        let hdr_name = hdr_name.to_owned();
+        let hdr_val = hdr_val.to_owned();
+        async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(gw_addr).await.unwrap();
+            let raw_req = format!(
+                "GET /legacy/users HTTP/1.1\r\nHost: {host}\r\n{hdr_name}: {hdr_val}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(raw_req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).await.unwrap();
+            resp
+        }
+    };
+
+    // Matches host (port ignored) + path + method + case-insensitive header name.
+    let matched_resp = send("GOOGLE.COM:8080", "FOO", "bar").await;
+    assert!(
+        matched_resp.starts_with("HTTP/1.1 200 OK\r\n")
+            && matched_resp.contains("users-v2:POST:/v2/users/search:"),
+        "unexpected response: {matched_resp}"
+    );
+
+    // Mismatched header falls through to catch-all rule.
+    let missed_resp = send("google.com", "foo", "wrong").await;
+    assert!(
+        missed_resp.starts_with("HTTP/1.1 200 OK\r\n")
+            && missed_resp.contains("fallback:GET:/legacy/users:"),
+        "unexpected response: {missed_resp}"
+    );
+
+    assert_eq!(users_v2_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(fallback_hits.load(Ordering::Relaxed), 1);
+}

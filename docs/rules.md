@@ -28,8 +28,11 @@ services:
 rules:
   - name: <string>        # required, non-empty, unique
     service: <string>     # required, must match a declared services[].name
+    hosts: [<string>]     # optional, defaults to [] (matches any host)
     paths: [<string>]     # optional, defaults to [] (matches any path)
     methods: [<string>]   # optional, defaults to [] (matches any method)
+    headers:              # optional, defaults to {} (matches any headers)
+      <name>: <string>    # case-insensitive header name, exact value match
     target:               # optional, defaults to preserving incoming method & path
       method: <string>    # optional, "" or omitted preserves incoming method
       path: <string>      # optional, "" or omitted preserves incoming path
@@ -56,36 +59,31 @@ A list of routing rules evaluated against incoming HTTP requests.
 |---|---|---|---|
 | `name` | **Yes** | `string` | Non-empty, unique across `rules`. Used in diagnostics, logs, and spans. |
 | `service` | **Yes** | `string` | Must reference an existing `services[].name`. |
+| `hosts` | No | `list<string>` | Hostnames (e.g., `"google.com"`) or `"*"` to match any host (including requests with no `Host` header). Omitting `hosts` or setting `hosts: []` is equivalent to `hosts: ["*"]`. Hostnames are compared case-insensitively and any incoming `:port` is ignored. Rule entries must not include ports, `/`, `?`, `#`, `\`, `@`, or whitespace. |
 | `paths` | No | `list<string>` | Exact literal paths starting with `/` (e.g., `"/v1/users"`) or `"*"` to match any path. Omitting `paths` or setting `paths: []` is equivalent to `paths: ["*"]`. Paths must not contain `?`, `#`, `\`, `..` traversal segments, or control characters, and cannot be `/healthz` or `/readyz`. |
 | `methods` | No | `list<string>` | Uppercase HTTP verbs (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`) or `"*"` to match any method. Omitting `methods` or setting `methods: []` is equivalent to `methods: ["*"]`. |
+| `headers` | No | `map<string, string>` | Required request headers (`header_name: value`). Header names are matched case-insensitively and must be unique within a rule; values are matched exactly. Every configured header must be present on the incoming request. Omitting `headers` or setting `headers: {}` matches any headers. |
 | `target` | No | `object` | Optional upstream request override. When omitted, the incoming request's method and path are forwarded unchanged. |
 | `target.method` | No | `string` | Uppercase HTTP verb (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`). Omitting it or setting `""` preserves the incoming request method. |
 | `target.path` | No | `string` | Literal path starting with `/` (no `?`, `#`, `\`, `..`, or control characters). Omitting it or setting `""` preserves the incoming request path. |
 
 ---
 
-## 4. Matching and Specificity Precedence
+## 4. Matching and Declaration-Order Precedence
 
-Every rule expands into `(path_pattern, method_pattern)` pairs:
+Every rule specifies up to four matching dimensions (`hosts`, `paths`, `methods`, `headers`):
 
-- `paths` omitted, `[]`, or `["*"]` produces `Any` path.
-- `methods` omitted, `[]`, or `["*"]` produces `Any` method.
+- `hosts` omitted, `[]`, or `["*"]` matches any host (and ignores any incoming `:port`).
+- `paths` omitted, `[]`, or `["*"]` matches any path.
+- `methods` omitted, `[]`, or `["*"]` matches any method.
+- `headers` omitted or `{}` matches any headers; otherwise **every** listed `(name, value)` must match (case-insensitive on `name`, exact on `value`).
 
-When an incoming request arrives, Portal selects the single most specific matching rule using a deterministic 4-tier precedence order (independent of rule ordering in the YAML file):
-
-1. **Tier 1 — Exact path + Exact method** (`("/orders", POST)`)
-2. **Tier 2 — Exact path + Any method** (`("/orders", *)`)
-3. **Tier 3 — Any path + Exact method** (`("*", DELETE)`)
-4. **Tier 4 — Any path + Any method** (`("*", *)`)
-
-### Duplicate Route Collisions
-
-If two rules claim the same `(path_pattern, method_pattern)` pair (including `[]` vs `["*"]` equivalence), startup fails with a validation error naming both conflicting rules.
+When an incoming request arrives, Portal evaluates rules in **YAML declaration order** and selects the **first rule** where **all** specified dimensions match.
 
 ### Unmatched Requests (`404` vs `405`)
 
-- **No rule matches the path** (and no `*` path rule covers the request): Portal returns `404 Not Found` with JSON body `{"error":"route_not_found"}`.
-- **An exact-path rule matches the path, but no rule allows the incoming HTTP method** (and no `*` path rule covers that method): Portal returns `405 Method Not Allowed` with JSON body `{"error":"method_not_allowed"}` and an `Allow` header listing the permitted methods for that path.
+- **No rule matches the `(host, path, headers)` criteria**: Portal returns `404 Not Found` with JSON body `{"error":"route_not_found"}`.
+- **At least one rule matches `(host, path, headers)`, but none allows the incoming HTTP method**: Portal returns `405 Method Not Allowed` with JSON body `{"error":"method_not_allowed"}` and an `Allow` header listing the permitted methods across those matching rules.
 
 ---
 
@@ -162,9 +160,9 @@ rules:
     service: users-svc
 ```
 
-### 4-Tier Precedence Coexistence
+### Declaration-Order Precedence (First Rule Wins)
 
-Demonstrates all four specificity tiers coexisting without conflict:
+Demonstrates rules evaluated in YAML declaration order from most specific to catch-all fallback:
 
 <!-- portal:valid name="precedence" -->
 ```yaml
@@ -210,6 +208,29 @@ rules:
   - name: legacy-users-search
     paths: [/legacy/users]
     methods: [GET]
+    service: users-v2
+    target:
+      method: POST
+      path: /v2/users/search
+```
+
+### Host and Header Matching
+
+Matches `GET /legacy/users` only when `Host` is `google.com` (ignoring any `:port`) and header `foo` (case-insensitive) equals `bar`:
+
+<!-- portal:valid name="host-and-headers" -->
+```yaml
+services:
+  - name: users-v2
+    url: https://users.internal:8443
+
+rules:
+  - name: legacy-users-search
+    paths: [/legacy/users]
+    hosts: [google.com]
+    methods: [GET]
+    headers:
+      foo: bar
     service: users-v2
     target:
       method: POST
