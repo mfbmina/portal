@@ -511,6 +511,7 @@ mod tests {
                 original_host: Some("gw.example.com".into()),
                 original_proto: Some("https".into()),
                 body: text_body("payload"),
+                allowed_upgrades: vec![],
             })
             .await
             .unwrap();
@@ -608,6 +609,7 @@ mod tests {
                 original_host: None,
                 original_proto: None,
                 body: empty_body(),
+                allowed_upgrades: vec![],
             })
             .instrument(parent_span)
             .await
@@ -645,6 +647,7 @@ mod tests {
                 original_host: None,
                 original_proto: None,
                 body: empty_body(),
+                allowed_upgrades: vec![],
             })
             .await
             .unwrap_err();
@@ -668,6 +671,7 @@ mod tests {
                 original_host: None,
                 original_proto: None,
                 body: empty_body(),
+                allowed_upgrades: vec![],
             })
             .await
             .unwrap_err();
@@ -746,6 +750,7 @@ mod tests {
                 original_host: None,
                 original_proto: None,
                 body: empty_body(),
+                allowed_upgrades: vec![],
             })
             .await
             .unwrap();
@@ -768,6 +773,7 @@ mod tests {
                 original_host: None,
                 original_proto: None,
                 body: empty_body(),
+                allowed_upgrades: vec![],
             })
             .await
             .unwrap_err();
@@ -791,6 +797,7 @@ mod tests {
                 original_host: None,
                 original_proto: None,
                 body: empty_body(),
+                allowed_upgrades: vec![],
             })
             .await
             .unwrap_err();

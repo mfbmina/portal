@@ -11,8 +11,8 @@ use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use self::model::{
     ForwardedOutcome, GatewayConfig, GatewayError, HeaderValuePattern, HostPattern, HttpMethod,
     IncomingRequest, MethodPattern, PathPattern, ResolvedTarget, RouteMatchError, RoutingRule,
-    ServiceTarget, TargetOverride, UpstreamBaseUrl, UpstreamRequest, UpstreamResponse,
-    normalize_incoming_host, validate_literal_path,
+    ServiceTarget, TargetOverride, UpgradeProtocol, UpstreamBaseUrl, UpstreamRequest,
+    UpstreamResponse, normalize_incoming_host, validate_literal_path,
 };
 use self::ports::{GatewayDeps, UpstreamForwarder};
 use crate::Error;
@@ -50,6 +50,7 @@ struct CompiledRule {
     methods: Vec<MethodPattern>,
     headers: BTreeMap<String, CompiledHeaderPattern>,
     target: TargetOverride,
+    allowed_upgrades: Vec<UpgradeProtocol>,
 }
 
 impl CompiledRule {
@@ -331,6 +332,7 @@ impl RoutingTable {
                     method: outbound_method,
                     upstream_base_url: rule.upstream_base_url.clone(),
                     upstream_path: rule.upstream_base_url.join_path(&outbound_path),
+                    allowed_upgrades: rule.allowed_upgrades.clone(),
                 });
             }
             for pattern in &rule.methods {
@@ -423,7 +425,7 @@ fn resolve_outbound_path(
 
 fn compile_rule(
     rule: RoutingRule,
-    services: &HashMap<String, UpstreamBaseUrl>,
+    services: &HashMap<String, IndexedService>,
     seen_rule_names: &mut HashSet<String>,
     host_collector: &mut RegexSetCollector,
     path_collector: &mut RegexSetCollector,
@@ -441,11 +443,15 @@ fn compile_rule(
     }
 
     let service_name = rule.service.trim().to_owned();
-    let base_url = services.get(&service_name).ok_or_else(|| {
+    let indexed_service = services.get(&service_name).ok_or_else(|| {
         Error::Validation(format!(
             "rule {rule_name:?} references unknown service {service_name:?}"
         ))
     })?;
+    let base_url = &indexed_service.url;
+    let allowed_upgrades = rule
+        .upgrades
+        .unwrap_or_else(|| indexed_service.upgrades.clone());
 
     let hosts = if rule.hosts.is_empty() {
         vec![HostPattern::Any]
@@ -529,6 +535,7 @@ fn compile_rule(
         methods,
         headers: compiled_headers,
         target: rule.target,
+        allowed_upgrades,
     })
 }
 
@@ -612,7 +619,12 @@ pub fn normalize_rule_headers(
     Ok(normalized)
 }
 
-fn index_services(services: Vec<ServiceTarget>) -> Result<HashMap<String, UpstreamBaseUrl>, Error> {
+struct IndexedService {
+    url: UpstreamBaseUrl,
+    upgrades: Vec<UpgradeProtocol>,
+}
+
+fn index_services(services: Vec<ServiceTarget>) -> Result<HashMap<String, IndexedService>, Error> {
     if services.is_empty() {
         return Err(Error::Validation(
             "at least one service must be declared".into(),
@@ -624,7 +636,11 @@ fn index_services(services: Vec<ServiceTarget>) -> Result<HashMap<String, Upstre
         if name.is_empty() {
             return Err(Error::Validation("service name must not be empty".into()));
         }
-        if map.insert(name.clone(), svc.url).is_some() {
+        let indexed = IndexedService {
+            url: svc.url,
+            upgrades: svc.upgrades,
+        };
+        if map.insert(name.clone(), indexed).is_some() {
             return Err(Error::Validation(format!(
                 "duplicate service name {name:?}"
             )));
@@ -701,6 +717,7 @@ impl<D> GatewayService<D> {
             client_ip: incoming.client_ip,
             original_host: incoming.original_host,
             original_proto: incoming.original_proto,
+            allowed_upgrades: resolved.allowed_upgrades,
             body: incoming.body,
         };
 
@@ -721,6 +738,7 @@ mod tests {
         ServiceTarget {
             name: name.to_owned(),
             url: UpstreamBaseUrl::parse(url).unwrap(),
+            upgrades: vec![],
         }
     }
 
@@ -744,7 +762,82 @@ mod tests {
             headers: BTreeMap::new(),
             service: service.into(),
             target,
+            upgrades: None,
         }
+    }
+
+    #[test]
+    fn parses_upgrade_protocol_case_insensitively_and_rejects_unknown() {
+        assert_eq!(
+            UpgradeProtocol::parse("websocket").unwrap(),
+            UpgradeProtocol::WebSocket
+        );
+        assert_eq!(
+            UpgradeProtocol::parse("WebSocket").unwrap(),
+            UpgradeProtocol::WebSocket
+        );
+        assert!(matches!(
+            UpgradeProtocol::parse("h2c"),
+            Err(Error::Validation(_))
+        ));
+        assert!(matches!(
+            UpgradeProtocol::parse(""),
+            Err(Error::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn resolves_rule_upgrades_inheriting_overriding_and_disabling_service_default() {
+        let mut ws_service = sample_service("realtime", "http://127.0.0.1:9001");
+        ws_service.upgrades = vec![UpgradeProtocol::WebSocket];
+        let http_service = sample_service("api", "http://127.0.0.1:9002");
+
+        let mut inherit_rule = rule(
+            "inherit-ws",
+            vec![PathPattern::parse("/ws").unwrap()],
+            vec![MethodPattern::Exact(HttpMethod::Get)],
+            "realtime",
+            TargetOverride::default(),
+        );
+        inherit_rule.upgrades = None;
+
+        let mut opt_out_rule = rule(
+            "opt-out",
+            vec![PathPattern::parse("/status").unwrap()],
+            vec![MethodPattern::Exact(HttpMethod::Get)],
+            "realtime",
+            TargetOverride::default(),
+        );
+        opt_out_rule.upgrades = Some(vec![]);
+
+        let mut opt_in_rule = rule(
+            "opt-in",
+            vec![PathPattern::parse("/stream").unwrap()],
+            vec![MethodPattern::Exact(HttpMethod::Get)],
+            "api",
+            TargetOverride::default(),
+        );
+        opt_in_rule.upgrades = Some(vec![UpgradeProtocol::WebSocket]);
+
+        let table = compile_single(
+            vec![ws_service, http_service],
+            vec![inherit_rule, opt_out_rule, opt_in_rule],
+        );
+
+        let inherited = table
+            .match_request("/ws", HttpMethod::Get, None, &[])
+            .unwrap();
+        assert_eq!(inherited.allowed_upgrades, vec![UpgradeProtocol::WebSocket]);
+
+        let opted_out = table
+            .match_request("/status", HttpMethod::Get, None, &[])
+            .unwrap();
+        assert!(opted_out.allowed_upgrades.is_empty());
+
+        let opted_in = table
+            .match_request("/stream", HttpMethod::Get, None, &[])
+            .unwrap();
+        assert_eq!(opted_in.allowed_upgrades, vec![UpgradeProtocol::WebSocket]);
     }
 
     #[test]
@@ -844,6 +937,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 service: "google".into(),
                 target: TargetOverride::default(),
+                upgrades: None,
             }],
         );
 
@@ -892,6 +986,7 @@ mod tests {
                 headers,
                 service: "vip".into(),
                 target: TargetOverride::default(),
+                upgrades: None,
             }],
         );
 
@@ -947,6 +1042,7 @@ mod tests {
                 headers,
                 service: "foo".into(),
                 target: TargetOverride::default(),
+                upgrades: None,
             }],
         );
 
@@ -1014,6 +1110,7 @@ mod tests {
                     headers: bad_name,
                     service: "foo".into(),
                     target: TargetOverride::default(),
+                    upgrades: None,
                 }],
             }),
             Err(Error::Validation(_))
@@ -1036,6 +1133,7 @@ mod tests {
                     headers: bad_val,
                     service: "foo".into(),
                     target: TargetOverride::default(),
+                    upgrades: None,
                 }],
             }),
             Err(Error::Validation(_))
@@ -1362,6 +1460,7 @@ mod tests {
                     headers,
                     service: "specific".into(),
                     target: TargetOverride::default(),
+                    upgrades: None,
                 },
             ],
         );
@@ -1501,6 +1600,7 @@ mod tests {
                 headers,
                 service: "svc".into(),
                 target: TargetOverride::default(),
+                upgrades: None,
             }],
         );
 
@@ -1551,6 +1651,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 service: "svc".into(),
                 target: TargetOverride::from_raw(None, Some("/v2/orders/$2/for/$1")).unwrap(),
+                upgrades: None,
             }],
         );
 
@@ -1574,6 +1675,7 @@ mod tests {
                     headers: BTreeMap::new(),
                     service: "svc".into(),
                     target: TargetOverride::default(),
+                    upgrades: None,
                 }],
             });
             assert!(
@@ -1594,6 +1696,7 @@ mod tests {
             headers: BTreeMap::new(),
             service: "svc-a".into(),
             target: TargetOverride::default(),
+            upgrades: None,
         };
         let exact_rule = RoutingRule {
             name: "exact-users-me".into(),
@@ -1604,6 +1707,7 @@ mod tests {
             headers: BTreeMap::new(),
             service: "svc-b".into(),
             target: TargetOverride::default(),
+            upgrades: None,
         };
 
         let table = compile_single(
@@ -1635,6 +1739,7 @@ mod tests {
                     headers: BTreeMap::new(),
                     service: "svc".into(),
                     target: TargetOverride::default(),
+                    upgrades: None,
                 }],
             });
             assert!(matches!(res, Err(Error::Validation(_))));
@@ -1652,6 +1757,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 service: "svc".into(),
                 target: TargetOverride::from_raw(None, Some("/$1")).unwrap(),
+                upgrades: None,
             }],
         );
         assert_eq!(
@@ -1684,6 +1790,7 @@ mod tests {
                     headers: h1,
                     service: "svc-1".into(),
                     target: TargetOverride::default(),
+                    upgrades: None,
                 },
                 RoutingRule {
                     name: "r2".into(),
@@ -1694,6 +1801,7 @@ mod tests {
                     headers: h2,
                     service: "svc-2".into(),
                     target: TargetOverride::default(),
+                    upgrades: None,
                 },
             ],
         );
@@ -1749,6 +1857,7 @@ mod tests {
                 headers: std::collections::BTreeMap::new(),
                 service: "svc".to_owned(),
                 target: TargetOverride::default(),
+                upgrades: None,
             }],
         ));
 
@@ -1816,6 +1925,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 service: "svc".to_owned(),
                 target: TargetOverride::default(),
+                upgrades: None,
             });
         }
         // Higher-priority regex override on /svc/42 for POST, plus a fallback wildcard.
@@ -1828,6 +1938,7 @@ mod tests {
             headers: BTreeMap::new(),
             service: "svc".to_owned(),
             target: TargetOverride::default(),
+            upgrades: None,
         });
         rules.push(RoutingRule {
             name: "fallback-get".to_owned(),
@@ -1838,12 +1949,14 @@ mod tests {
             headers: BTreeMap::new(),
             service: "svc".to_owned(),
             target: TargetOverride::default(),
+            upgrades: None,
         });
 
         let table = compile_single(
             vec![ServiceTarget {
                 name: "svc".to_owned(),
                 url: UpstreamBaseUrl::parse("http://upstream:8080").unwrap(),
+                upgrades: vec![],
             }],
             rules,
         );

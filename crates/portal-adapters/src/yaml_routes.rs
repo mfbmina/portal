@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use portal_core::Error;
 use portal_core::gateway::model::{
     GatewayConfig, HeaderValuePattern, HostPattern, MethodPattern, PathPattern, RoutingRule,
-    ServiceTarget, TargetOverride, UpstreamBaseUrl,
+    ServiceTarget, TargetOverride, UpgradeProtocol, UpstreamBaseUrl,
 };
 use portal_core::gateway::normalize_rule_headers;
 use portal_core::gateway::ports::RouteConfigSource;
@@ -25,6 +25,8 @@ struct RawGatewayYaml {
 struct RawServiceYaml {
     name: String,
     url: String,
+    #[serde(default)]
+    upgrades: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -51,6 +53,8 @@ struct RawRuleYaml {
     service: String,
     #[serde(default)]
     target: Option<RawTargetYaml>,
+    #[serde(default)]
+    upgrades: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -94,9 +98,15 @@ impl YamlRouteConfigSource {
             .services
             .into_iter()
             .map(|svc| {
+                let upgrades = svc
+                    .upgrades
+                    .iter()
+                    .map(|u| UpgradeProtocol::parse(u))
+                    .collect::<Result<Vec<_>, Error>>()?;
                 Ok(ServiceTarget {
                     name: svc.name,
                     url: UpstreamBaseUrl::parse(&svc.url)?,
+                    upgrades,
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
@@ -176,6 +186,15 @@ fn convert_rule(raw: RawRuleYaml) -> Result<RoutingRule, Error> {
         })
         .transpose()?;
 
+    let upgrades = raw
+        .upgrades
+        .map(|list| {
+            list.iter()
+                .map(|u| UpgradeProtocol::parse(u))
+                .collect::<Result<Vec<_>, Error>>()
+        })
+        .transpose()?;
+
     Ok(RoutingRule {
         name: raw.name,
         priority,
@@ -185,6 +204,7 @@ fn convert_rule(raw: RawRuleYaml) -> Result<RoutingRule, Error> {
         headers,
         service: raw.service,
         target,
+        upgrades,
     })
 }
 
@@ -449,6 +469,73 @@ rules:
             "services:\n  - name: s\n    url: http://127.0.0.1:9002\nrules:\n  - name: r\n    headers:\n      x-env: prod\n    service: s\n",
         ] {
             let err = YamlRouteConfigSource::parse_str(legacy_yaml).unwrap_err();
+            assert!(matches!(err, Error::Validation(_)));
+        }
+    }
+
+    #[test]
+    fn parses_optional_service_and_rule_upgrades() {
+        let yaml = r#"
+services:
+  - name: realtime
+    url: http://127.0.0.1:9001
+    upgrades:
+      - WebSocket
+  - name: api
+    url: http://127.0.0.1:9002
+rules:
+  - name: inherit-ws
+    paths:
+      - exact: /ws
+    service: realtime
+  - name: opt-out
+    paths:
+      - exact: /status
+    upgrades: []
+    service: realtime
+  - name: opt-in
+    paths:
+      - exact: /stream
+    upgrades:
+      - websocket
+    service: api
+  - name: plain-http
+    paths:
+      - exact: /users
+    service: api
+"#;
+
+        let cfg = YamlRouteConfigSource::parse_str(yaml).unwrap();
+        let table = RoutingTable::compile(cfg).unwrap();
+
+        let ws = table
+            .match_request("/ws", HttpMethod::Get, None, &[])
+            .unwrap();
+        assert_eq!(ws.allowed_upgrades.len(), 1);
+
+        let status = table
+            .match_request("/status", HttpMethod::Get, None, &[])
+            .unwrap();
+        assert!(status.allowed_upgrades.is_empty());
+
+        let stream = table
+            .match_request("/stream", HttpMethod::Get, None, &[])
+            .unwrap();
+        assert_eq!(stream.allowed_upgrades.len(), 1);
+
+        let users = table
+            .match_request("/users", HttpMethod::Get, None, &[])
+            .unwrap();
+        assert!(users.allowed_upgrades.is_empty());
+    }
+
+    #[test]
+    fn rejects_unknown_and_hostile_upgrade_protocols() {
+        for bad_proto in ["h2c", "", "   ", "*", "ws\0"] {
+            let yaml = format!(
+                "services:\n  - name: s\n    url: http://127.0.0.1:9001\n    upgrades: [{bad_proto:?}]\nrules:\n  - name: r\n    service: s\n"
+            );
+            let err = YamlRouteConfigSource::parse_str(&yaml).unwrap_err();
             assert!(matches!(err, Error::Validation(_)));
         }
     }

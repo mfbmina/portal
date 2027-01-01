@@ -156,6 +156,7 @@ rules:
                     body: http_body_util::Full::new(bytes::Bytes::from(format!("p{i}")))
                         .map_err(|never| match never {})
                         .boxed_unsync(),
+                    allowed_upgrades: vec![],
                 })
                 .await
                 .unwrap();
@@ -227,6 +228,7 @@ rules:
                 body: http_body_util::Full::new(bytes::Bytes::new())
                     .map_err(|never| match never {})
                     .boxed_unsync(),
+                allowed_upgrades: vec![],
             })
             .await
             .unwrap()
