@@ -54,8 +54,22 @@ A fast, DB-less, declarative HTTP API gateway written in pure Rust.
 - **Spec-compliant errors**: Returns structured JSON errors for `404 route_not_found`, `405 method_not_allowed` (with `Allow` header), `502 bad_gateway`, `503` load shedding, and `504 gateway_timeout`.
 
 ### Load Balancing
-- **Weighted multi-target services**: Distribute traffic across multiple upstream `targets` with configurable weights (`1..=65535`).
-- **Built-in algorithms**: `round_robin` (default), `least_requests`, and `random`.
+- **Weighted multi-target services**: Distribute traffic across multiple upstream `targets` with configurable weights (`1..=65535`, default `100`), while keeping single-target `url` shorthand backwards-compatible with a zero-overhead fast path.
+- **Lock-free built-in algorithms**:
+  - `round_robin` *(default)* — precomputed GCD-reduced smooth weighted round-robin (`O(1)` atomic cursor).
+  - `least_requests` — cache-padded atomic in-flight counters with RAII drop guards and rotating tie-breaking.
+  - `random` — lock-free thread-local PRNG over cumulative weights.
+
+```yaml
+services:
+  - name: api
+    balancer: least_requests
+    targets:
+      - url: http://127.0.0.1:9001
+        weight: 200
+      - url: http://127.0.0.1:9002
+        weight: 100
+```
 
 ### Streaming & Protocol Upgrades
 - **Zero-copy streaming**: Streams request and response bodies concurrently via Hyper without buffering payloads in memory.
@@ -174,6 +188,7 @@ DURATION=60s CONNECTIONS=256 FIXED_RPS=10000 ./scripts/compare.sh
 just up           # Start local dev stack (Jaeger) via docker compose
 just gates        # Format check, clippy (-D warnings), unit/doc tests, cargo-deny
 just integration  # Run workspace integration tests
+cargo bench -p portal-core  # Run Criterion load balancer microbenchmarks
 just down         # Stop local dev stack
 ```
 
