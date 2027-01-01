@@ -31,8 +31,9 @@ hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "rustls-native-certs", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 opentelemetry = "0.28"
-opentelemetry-otlp = { version = "0.28", features = ["grpc-tonic", "metrics", "trace"] }
-opentelemetry_sdk = { version = "0.28", features = ["rt-tokio", "metrics", "trace"] }
+opentelemetry-appender-tracing = { version = "0.28", features = ["experimental_use_tracing_span_context"] }
+opentelemetry-otlp = { version = "0.28", features = ["grpc-tonic", "metrics", "trace", "logs"] }
+opentelemetry_sdk = { version = "0.28", features = ["rt-tokio", "metrics", "trace", "logs"] }
 regex = "1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

@@ -33,6 +33,10 @@ pub enum Error {
     #[error("adapter error: {0}")]
     Adapter(#[from] AdapterError),
 
+    /// Runtime initialization or telemetry error.
+    #[error("runtime error: {0}")]
+    Runtime(#[from] portal_runtime::Error),
+
     /// HTTP listener or server error.
     #[error("http server error: {0}")]
     Http(#[from] std::io::Error),
@@ -57,10 +61,9 @@ impl GatewayDeps<ProxyBody> for ApiDeps {
 /// Returns [`Error`] if configuration loading, manifest validation, or listener binding fails.
 pub async fn run() -> Result<(), Error> {
     let cfg = ApiConfig::load()?;
-    let service_name = cfg.runtime.name.clone();
-    let env = cfg.runtime.env.clone();
+    let runtime_cfg = cfg.runtime.clone();
 
-    portal_runtime::run(&service_name, &env, || boot(cfg)).await
+    portal_runtime::run_with_config(&runtime_cfg, || boot(cfg)).await
 }
 
 async fn load_routing_table(path: &str) -> Result<Arc<RoutingTable>, Error> {

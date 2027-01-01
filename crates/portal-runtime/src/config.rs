@@ -12,6 +12,40 @@ pub struct HttpConfig {
     pub port: u16,
 }
 
+/// Output format for stdout structured logs.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    /// Single-line JSON with `trace_id` and `span_id` correlation (default).
+    #[default]
+    Json,
+    /// Multi-line human-readable format for local development.
+    Pretty,
+    /// Single-line compact human-readable format.
+    Compact,
+}
+
+/// Logging configuration (`SERVICE_LOG__*`), with `RUST_LOG` overriding `level`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct LogConfig {
+    /// Log output format (`json`, `pretty`, `compact`).
+    pub format: LogFormat,
+    /// `tracing_subscriber` filter directive (overridden by `RUST_LOG` if set).
+    pub level: String,
+    /// Whether to emit span close events in stdout logs.
+    pub span_events: bool,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        Self {
+            format: LogFormat::Json,
+            level: "info".to_owned(),
+            span_events: false,
+        }
+    }
+}
+
 /// Shared runtime configuration flattened into every binary's config struct.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct RuntimeConfig {
@@ -21,6 +55,8 @@ pub struct RuntimeConfig {
     pub env: String,
     /// HTTP listener settings.
     pub http: HttpConfig,
+    /// Logging settings (`SERVICE_LOG__*`).
+    pub log: LogConfig,
 }
 
 impl RuntimeConfig {
@@ -37,7 +73,10 @@ impl RuntimeConfig {
             .set_default("name", service_name)?
             .set_default("env", "local")?
             .set_default("http.host", "0.0.0.0")?
-            .set_default("http.port", 8000_i64)
+            .set_default("http.port", 8000_i64)?
+            .set_default("log.format", "json")?
+            .set_default("log.level", "info")?
+            .set_default("log.span_events", false)
     }
 
     /// Layers `SERVICE_`-prefixed environment variables (`__` nesting) over
@@ -80,6 +119,9 @@ mod tests {
         assert_eq!(cfg.env, "local");
         assert_eq!(cfg.http.host, "0.0.0.0");
         assert_eq!(cfg.http.port, 8000);
+        assert_eq!(cfg.log.format, LogFormat::Json);
+        assert_eq!(cfg.log.level, "info");
+        assert!(!cfg.log.span_events);
     }
 
     #[test]
