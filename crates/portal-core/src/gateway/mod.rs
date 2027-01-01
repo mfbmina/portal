@@ -1,5 +1,6 @@
 //! Core HTTP API gateway routing domain.
 
+pub mod balancer;
 pub mod model;
 pub mod ports;
 
@@ -8,11 +9,12 @@ use std::sync::Arc;
 
 use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 
+use self::balancer::{InFlightGuard, ServiceBalancer};
 use self::model::{
     ForwardedOutcome, GatewayConfig, GatewayError, HeaderValuePattern, HostPattern, HttpMethod,
     IncomingRequest, MethodPattern, PathPattern, ResolvedTarget, RouteMatchError, RoutingRule,
-    ServiceTarget, TargetOverride, UpgradeProtocol, UpstreamBaseUrl, UpstreamRequest,
-    UpstreamResponse, normalize_incoming_host, validate_literal_path,
+    ServiceTarget, TargetOverride, UpgradeProtocol, UpstreamRequest, UpstreamResponse,
+    normalize_incoming_host, validate_literal_path,
 };
 use self::ports::{GatewayDeps, UpstreamForwarder};
 use crate::Error;
@@ -44,7 +46,7 @@ struct CompiledRule {
     rule_name: String,
     priority: u32,
     service_name: String,
-    upstream_base_url: UpstreamBaseUrl,
+    balancer: Arc<ServiceBalancer>,
     hosts: Vec<CompiledHostPattern>,
     paths: Vec<CompiledPathPattern>,
     methods: Vec<MethodPattern>,
@@ -275,6 +277,17 @@ impl RoutingTable {
         host: Option<&str>,
         headers: &[(String, String)],
     ) -> Result<ResolvedTarget, RouteMatchError> {
+        let (resolved, _guard) = self.match_request_with_guard(path, method, host, headers)?;
+        Ok(resolved)
+    }
+
+    fn match_request_with_guard(
+        &self,
+        path: &str,
+        method: HttpMethod,
+        host: Option<&str>,
+        headers: &[(String, String)],
+    ) -> Result<(ResolvedTarget, Option<InFlightGuard<'_>>), RouteMatchError> {
         if validate_literal_path(path, "request path").is_err() {
             return Err(RouteMatchError::BadRequest);
         }
@@ -326,14 +339,16 @@ impl RoutingTable {
                 let outbound_method = rule.target.method.unwrap_or(method);
                 let outbound_path =
                     resolve_outbound_path(path, rule.target.path.as_deref(), matched_path_regex)?;
-                return Ok(ResolvedTarget {
+                let selected = rule.balancer.select();
+                let resolved = ResolvedTarget {
                     rule_name: rule.rule_name.clone(),
                     service_name: rule.service_name.clone(),
                     method: outbound_method,
-                    upstream_base_url: rule.upstream_base_url.clone(),
-                    upstream_path: rule.upstream_base_url.join_path(&outbound_path),
+                    upstream_base_url: selected.url.clone(),
+                    upstream_path: selected.url.join_path(&outbound_path),
                     allowed_upgrades: rule.allowed_upgrades.clone(),
-                });
+                };
+                return Ok((resolved, selected.guard));
             }
             for pattern in &rule.methods {
                 if let MethodPattern::Exact(m) = pattern {
@@ -448,7 +463,7 @@ fn compile_rule(
             "rule {rule_name:?} references unknown service {service_name:?}"
         ))
     })?;
-    let base_url = &indexed_service.url;
+    let balancer = Arc::clone(&indexed_service.balancer);
     let allowed_upgrades = rule
         .upgrades
         .unwrap_or_else(|| indexed_service.upgrades.clone());
@@ -529,7 +544,7 @@ fn compile_rule(
         rule_name,
         priority,
         service_name,
-        upstream_base_url: base_url.clone(),
+        balancer,
         hosts: compiled_hosts,
         paths: compiled_paths,
         methods,
@@ -620,7 +635,7 @@ pub fn normalize_rule_headers(
 }
 
 struct IndexedService {
-    url: UpstreamBaseUrl,
+    balancer: Arc<ServiceBalancer>,
     upgrades: Vec<UpgradeProtocol>,
 }
 
@@ -636,14 +651,16 @@ fn index_services(services: Vec<ServiceTarget>) -> Result<HashMap<String, Indexe
         if name.is_empty() {
             return Err(Error::Validation("service name must not be empty".into()));
         }
-        let first = svc.targets.first().ok_or_else(|| {
-            Error::Validation(format!("service {name:?} must declare at least one target"))
-        })?;
+        if svc.targets.is_empty() {
+            return Err(Error::Validation(format!(
+                "service {name:?} must declare at least one target"
+            )));
+        }
         for endpoint in &svc.targets {
             model::ServiceEndpoint::validate_weight(endpoint.weight)?;
         }
         let indexed = IndexedService {
-            url: first.url.clone(),
+            balancer: Arc::new(ServiceBalancer::new(svc.balancer, svc.targets)),
             upgrades: svc.upgrades,
         };
         if map.insert(name.clone(), indexed).is_some() {
@@ -696,13 +713,13 @@ impl<D> GatewayService<D> {
     where
         D: GatewayDeps<B>,
     {
-        let resolved = match self.routing_table.match_request(
+        let (resolved, _in_flight_guard) = match self.routing_table.match_request_with_guard(
             &incoming.path,
             incoming.method,
             incoming.original_host.as_deref(),
             &incoming.headers,
         ) {
-            Ok(resolved) => resolved,
+            Ok(pair) => pair,
             Err(err) => {
                 return ForwardedOutcome {
                     rule_name: None,
