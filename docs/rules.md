@@ -29,14 +29,14 @@ rules:
   - name: <string>        # required, non-empty, unique
     service: <string>     # required, must match a declared services[].name
     priority: <u32>       # optional, 0..=4294967295; computed via point system when omitted
-    hosts: [<string>]     # optional, defaults to [] (matches any host)
-    paths: [<string>]     # optional, defaults to [] (matches any path)
+    hosts: [<matcher>]    # optional, defaults to [] (matches any host); { exact: <str> } or { regex: <str> }
+    paths: [<matcher>]    # optional, defaults to [] (matches any path); { exact: <str> } or { regex: <str> }
     methods: [<string>]   # optional, defaults to [] (matches any method)
     headers:              # optional, defaults to {} (matches any headers)
-      <name>: <string>    # case-insensitive header name, exact value match
+      <name>: <matcher>   # case-insensitive header name, { exact: <str> } or { regex: <str> }
     target:               # optional, defaults to preserving incoming method & path
       method: <string>    # optional, "" or omitted preserves incoming method
-      path: <string>      # optional, "" or omitted preserves incoming path
+      path: <string>      # optional, "" or omitted preserves incoming path; supports $1/${name} captures
 ```
 
 ---
@@ -61,13 +61,13 @@ A list of routing rules evaluated against incoming HTTP requests.
 | `name` | **Yes** | `string` | Non-empty, unique across `rules`. Used in diagnostics, logs, and spans. |
 | `service` | **Yes** | `string` | Must reference an existing `services[].name`. |
 | `priority` | No | `integer` (`u32`) | Explicit rule priority (`0` to `4294967295`). When provided, the point system is ignored and this value is used directly. When omitted, priority is computed from the rule's matching criteria. |
-| `hosts` | No | `list<string>` | Hostnames (e.g., `"google.com"`) or `"*"` to match any host (including requests with no `Host` header). Omitting `hosts` or setting `hosts: []` is equivalent to `hosts: ["*"]`. Hostnames are compared case-insensitively and any incoming `:port` is ignored. Rule entries must not include ports, `/`, `?`, `#`, `\`, `@`, or whitespace. |
-| `paths` | No | `list<string>` | Exact literal paths starting with `/` (e.g., `"/v1/users"`) or `"*"` to match any path. Omitting `paths` or setting `paths: []` is equivalent to `paths: ["*"]`. Paths must not contain `?`, `#`, `\`, `..` traversal segments, or control characters, and cannot be `/healthz` or `/readyz`. |
+| `hosts` | No | `list<matcher>` | List of `{ exact: <str> }` or `{ regex: <str> }` entries (e.g., `exact: "google.com"`, `exact: "*"`, or `regex: "api-[0-9]+\\.example\\.com"`). Omitting `hosts` or setting `hosts: []` matches any host. Hostnames are normalized (case-insensitive, `:port` stripped); regexes are auto-anchored (`^(?:...)$`) and matched case-insensitively. |
+| `paths` | No | `list<matcher>` | List of `{ exact: <str> }` or `{ regex: <str> }` entries (e.g., `exact: "/v1/users"`, `exact: "*"`, or `regex: "/v1/users/([0-9]+)"`). Omitting `paths` or setting `paths: []` matches any path. Regexes are auto-anchored (`^(?:...)$`). Exact paths cannot be `/healthz` or `/readyz`. |
 | `methods` | No | `list<string>` | Uppercase HTTP verbs (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`) or `"*"` to match any method. Omitting `methods` or setting `methods: []` is equivalent to `methods: ["*"]`. |
-| `headers` | No | `map<string, string>` | Required request headers (`header_name: value`). Header names are matched case-insensitively and must be unique within a rule; values are matched exactly. Every configured header must be present on the incoming request. Omitting `headers` or setting `headers: {}` matches any headers. |
+| `headers` | No | `map<string, matcher>` | Required request headers (`header_name: { exact: <str> }` or `{ regex: <str> }`). Header names are matched case-insensitively and must be unique within a rule; regex values are auto-anchored (`^(?:...)$`). Every configured header must be present on the incoming request. Omitting `headers` or setting `headers: {}` matches any headers. |
 | `target` | No | `object` | Optional upstream request override. When omitted, the incoming request's method and path are forwarded unchanged. |
 | `target.method` | No | `string` | Uppercase HTTP verb (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`). Omitting it or setting `""` preserves the incoming request method. |
-| `target.path` | No | `string` | Literal path starting with `/` (no `?`, `#`, `\`, `..`, or control characters). Omitting it or setting `""` preserves the incoming request path. |
+| `target.path` | No | `string` | Literal path starting with `/` (no `?`, `#`, `\`, `..`, or control characters). Supports `$1` / `${name}` capture expansion when matched via a `paths` `regex`. Omitting it or setting `""` preserves the incoming request path. |
 
 ---
 
@@ -88,8 +88,8 @@ When an incoming request arrives, Portal evaluates rules in **descending priorit
 2. **Point system (when `priority` is omitted)**:
    - `+1` point per exact `methods` entry (wildcards/omitted add `0`).
    - `+1` point per `headers` entry.
-   - `+1` point per character in each exact `hosts` entry (wildcards/omitted add `0`).
-   - `+1` point per character in each exact `paths` entry (wildcards/omitted add `0`).
+   - `+1` point per character in each `exact` `hosts` entry (`regex` adds `+1`; wildcards/omitted add `0`).
+   - `+1` point per character in each `exact` `paths` entry (`regex` adds `+1`; wildcards/omitted add `0`).
    - Points are summed with saturating `u32` arithmetic (capped at `4294967295`).
 
 ### Unmatched Requests (`404` vs `405`)
@@ -143,7 +143,8 @@ services:
 
 rules:
   - name: explicit-wildcard
-    paths: ["*"]
+    paths:
+      - exact: "*"
     methods: ["*"]
     service: foo
     target:
@@ -164,8 +165,8 @@ services:
 rules:
   - name: users-read-write
     paths:
-      - /users
-      - /accounts
+      - exact: /users
+      - exact: /accounts
     methods:
       - GET
       - POST
@@ -190,12 +191,14 @@ services:
 
 rules:
   - name: create-order
-    paths: [/orders]
+    paths:
+      - exact: /orders
     methods: [POST]
     service: orders-write
 
   - name: orders-any-method
-    paths: [/orders]
+    paths:
+      - exact: /orders
     service: orders-read
 
   - name: delete-audit
@@ -218,7 +221,8 @@ services:
 
 rules:
   - name: legacy-users-search
-    paths: [/legacy/users]
+    paths:
+      - exact: /legacy/users
     methods: [GET]
     service: users-v2
     target:
@@ -238,11 +242,14 @@ services:
 
 rules:
   - name: legacy-users-search
-    paths: [/legacy/users]
-    hosts: [google.com]
+    paths:
+      - exact: /legacy/users
+    hosts:
+      - exact: google.com
     methods: [GET]
     headers:
-      foo: bar
+      foo:
+        exact: bar
     service: users-v2
     target:
       method: POST
@@ -263,7 +270,8 @@ services:
 
 rules:
   - name: orders-all-methods
-    paths: [/orders]
+    paths:
+      - exact: /orders
     service: orders-svc
 
   - name: global-options
@@ -286,13 +294,39 @@ services:
 rules:
   - name: specific-low
     priority: 1
-    paths: [/v1/users]
+    paths:
+      - exact: /v1/users
     methods: [GET]
     service: primary-svc
 
   - name: catch-all-override
     priority: 100
     service: override-svc
+```
+
+### Regex Matching and `$1` Capture Rewrite
+
+Matches `api-<digits>.example.com`, `/v1/users/<id>`, and `x-ver: 202x-xx` with auto-anchored regexes and rewrites `target.path` using `$1`:
+
+<!-- portal:valid name="regex-and-captures" -->
+```yaml
+services:
+  - name: users-v2
+    url: https://users.internal:8443
+
+rules:
+  - name: users-regex-rewrite
+    hosts:
+      - regex: "api-[0-9]+\\.example\\.com"
+    paths:
+      - regex: "/v1/users/([0-9]+)"
+    methods: [GET]
+    headers:
+      x-ver:
+        regex: "202[5-7]-[0-9]{2}"
+    service: users-v2
+    target:
+      path: "/v2/users/$1"
 ```
 
 ---
@@ -309,7 +343,8 @@ services:
 
 rules:
   - name: ""
-    paths: [/items]
+    paths:
+      - exact: /items
     service: foo
 ```
 
@@ -323,7 +358,8 @@ services:
 
 rules:
   - name: broken-ref
-    paths: [/items]
+    paths:
+      - exact: /items
     service: does-not-exist
 ```
 
@@ -337,12 +373,14 @@ services:
 
 rules:
   - name: duplicate-rule
-    paths: [/items]
+    paths:
+      - exact: /items
     methods: [GET]
     service: foo
 
   - name: duplicate-rule
-    paths: [/other]
+    paths:
+      - exact: /other
     methods: [POST]
     service: foo
 ```
@@ -357,7 +395,8 @@ services:
 
 rules:
   - name: hijack-healthz
-    paths: [/healthz]
+    paths:
+      - exact: /healthz
     service: foo
 ```
 
@@ -371,7 +410,8 @@ services:
 
 rules:
   - name: legacy-strip
-    paths: [/items]
+    paths:
+      - exact: /items
     service: foo
     strip_path: true
 ```
@@ -387,5 +427,19 @@ services:
 rules:
   - name: negative-priority
     priority: -1
+    service: foo
+```
+
+### Plain-String Path Matcher Rejected
+
+<!-- portal:invalid -->
+```yaml
+services:
+  - name: foo
+    url: http://127.0.0.1:9002
+
+rules:
+  - name: legacy-plain-string
+    paths: ["/items"]
     service: foo
 ```

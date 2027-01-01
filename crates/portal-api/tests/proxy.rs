@@ -114,7 +114,8 @@ services:
     url: http://{users_addr}
 rules:
   - name: legacy-redirect
-    paths: ["/legacy"]
+    paths:
+      - exact: "/legacy"
     methods: ["GET"]
     service: users
     target:
@@ -259,11 +260,14 @@ services:
     url: http://{fallback_addr}
 rules:
   - name: legacy-users-search
-    paths: [/legacy/users]
-    hosts: [google.com]
+    paths:
+      - exact: /legacy/users
+    hosts:
+      - exact: google.com
     methods: [GET]
     headers:
-      foo: bar
+      foo:
+        exact: bar
     service: users-v2
     target:
       method: POST
@@ -310,4 +314,70 @@ rules:
 
     assert_eq!(users_v2_hits.load(Ordering::Relaxed), 1);
     assert_eq!(fallback_hits.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn proxies_regex_hosts_paths_headers_with_capture_rewrite() {
+    let api_hits = Arc::new(AtomicUsize::new(0));
+    let api_addr = spawn_upstream("api", api_hits.clone(), Duration::ZERO).await;
+
+    let yaml = format!(
+        r#"
+services:
+  - name: api
+    url: http://{api_addr}
+rules:
+  - name: users-v1-to-v2
+    hosts:
+      - regex: "api-[0-9]+\\.example\\.com"
+    paths:
+      - regex: "/v1/users/([0-9]+)"
+    methods: [GET]
+    headers:
+      x-ver:
+        regex: "202[5-7]-[0-9]{{2}}"
+    service: api
+    target:
+      path: "/v2/users/$1"
+"#
+    );
+
+    let gw_addr = spawn_gateway(&yaml, Duration::from_secs(2), 64).await;
+
+    let send = |path: &str, host: &str, hdr_val: &str| {
+        let path = path.to_owned();
+        let host = host.to_owned();
+        let hdr_val = hdr_val.to_owned();
+        async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(gw_addr).await.unwrap();
+            let raw_req = format!(
+                "GET {path} HTTP/1.1\r\nHost: {host}\r\nx-ver: {hdr_val}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(raw_req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).await.unwrap();
+            resp
+        }
+    };
+
+    let ok_resp = send(
+        "/v1/users/42?active=true",
+        "api-9.example.com:8443",
+        "2027-01",
+    )
+    .await;
+    assert!(
+        ok_resp.starts_with("HTTP/1.1 200 OK\r\n")
+            && ok_resp.contains("api:GET:/v2/users/42?active=true:"),
+        "unexpected response: {ok_resp}"
+    );
+
+    // Partial path match must be rejected by auto-anchoring.
+    let miss_resp = send("/v1/users/42/extra", "api-9.example.com", "2027-01").await;
+    assert!(
+        miss_resp.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "expected 404, got: {miss_resp}"
+    );
+    assert_eq!(api_hits.load(Ordering::Relaxed), 1);
 }
