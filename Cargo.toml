@@ -33,6 +33,7 @@ hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "
 opentelemetry = "0.28"
 opentelemetry-otlp = { version = "0.28", features = ["grpc-tonic", "metrics", "trace"] }
 opentelemetry_sdk = { version = "0.28", features = ["rt-tokio", "metrics", "trace"] }
+regex = "1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "3.2"

@@ -11,6 +11,7 @@ testing = []
 
 [dependencies]
 async-trait.workspace = true
+regex.workspace = true
 thiserror.workspace = true
 time.workspace = true
 

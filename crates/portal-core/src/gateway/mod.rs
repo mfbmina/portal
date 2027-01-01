@@ -6,14 +6,38 @@ pub mod ports;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
+
 use self::model::{
-    GatewayConfig, GatewayError, HostPattern, HttpMethod, IncomingRequest, MethodPattern,
-    PathPattern, ResolvedTarget, RouteMatchError, RoutingRule, ServiceTarget, TargetOverride,
-    UpstreamBaseUrl, UpstreamRequest, UpstreamResponse, normalize_incoming_host,
+    GatewayConfig, GatewayError, HeaderValuePattern, HostPattern, HttpMethod, IncomingRequest,
+    MethodPattern, PathPattern, ResolvedTarget, RouteMatchError, RoutingRule, ServiceTarget,
+    TargetOverride, UpstreamBaseUrl, UpstreamRequest, UpstreamResponse, normalize_incoming_host,
     validate_literal_path,
 };
 use self::ports::{GatewayDeps, UpstreamForwarder};
 use crate::Error;
+
+const MAX_REGEX_SIZE_BYTES: usize = 10 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+enum CompiledHostPattern {
+    Any,
+    Exact(String),
+    Regex { set_idx: usize },
+}
+
+#[derive(Debug, Clone)]
+enum CompiledPathPattern {
+    Any,
+    Exact(String),
+    Regex { set_idx: usize, regex: Arc<Regex> },
+}
+
+#[derive(Debug, Clone)]
+enum CompiledHeaderPattern {
+    Exact(String),
+    Regex { set_idx: usize },
+}
 
 #[derive(Debug, Clone)]
 struct CompiledRule {
@@ -21,41 +45,77 @@ struct CompiledRule {
     priority: u32,
     service_name: String,
     upstream_base_url: UpstreamBaseUrl,
-    hosts: Vec<HostPattern>,
-    paths: Vec<PathPattern>,
+    hosts: Vec<CompiledHostPattern>,
+    paths: Vec<CompiledPathPattern>,
     methods: Vec<MethodPattern>,
-    headers: BTreeMap<String, String>,
+    headers: BTreeMap<String, CompiledHeaderPattern>,
     target: TargetOverride,
 }
 
 impl CompiledRule {
-    fn matches_non_method(
-        &self,
+    fn matches_non_method<'a>(
+        &'a self,
         path: &str,
         normalized_host: Option<&str>,
         incoming_headers: &[(String, String)],
-    ) -> bool {
+        host_matches: Option<&regex::SetMatches>,
+        path_matches: Option<&regex::SetMatches>,
+        header_matches: &HashMap<&str, Vec<regex::SetMatches>>,
+    ) -> Option<Option<&'a Arc<Regex>>> {
         let host_ok = self.hosts.iter().any(|pattern| match pattern {
-            HostPattern::Any => true,
-            HostPattern::Exact(expected) => normalized_host == Some(expected.as_str()),
+            CompiledHostPattern::Any => true,
+            CompiledHostPattern::Exact(expected) => normalized_host == Some(expected.as_str()),
+            CompiledHostPattern::Regex { set_idx } => {
+                host_matches.is_some_and(|m| m.matched(*set_idx))
+            }
         });
         if !host_ok {
-            return false;
+            return None;
         }
 
-        let path_ok = self.paths.iter().any(|pattern| match pattern {
-            PathPattern::Any => true,
-            PathPattern::Exact(expected) => path == expected,
-        });
+        let mut matched_path_regex = None;
+        let mut path_ok = false;
+        for pattern in &self.paths {
+            match pattern {
+                CompiledPathPattern::Any => {
+                    path_ok = true;
+                    break;
+                }
+                CompiledPathPattern::Exact(expected) if path == expected => {
+                    path_ok = true;
+                    break;
+                }
+                CompiledPathPattern::Exact(_) => {}
+                CompiledPathPattern::Regex { set_idx, regex }
+                    if path_matches.is_some_and(|m| m.matched(*set_idx)) =>
+                {
+                    path_ok = true;
+                    matched_path_regex = Some(regex);
+                    break;
+                }
+                CompiledPathPattern::Regex { .. } => {}
+            }
+        }
         if !path_ok {
-            return false;
+            return None;
         }
 
-        self.headers.iter().all(|(req_name, req_val)| {
-            incoming_headers
-                .iter()
-                .any(|(name, val)| name.eq_ignore_ascii_case(req_name) && val == req_val)
-        })
+        let headers_ok = self
+            .headers
+            .iter()
+            .all(|(req_name, req_val)| match req_val {
+                CompiledHeaderPattern::Exact(expected) => incoming_headers
+                    .iter()
+                    .any(|(name, val)| name.eq_ignore_ascii_case(req_name) && val == expected),
+                CompiledHeaderPattern::Regex { set_idx } => header_matches
+                    .get(req_name.as_str())
+                    .is_some_and(|matches_list| matches_list.iter().any(|m| m.matched(*set_idx))),
+            });
+        if !headers_ok {
+            return None;
+        }
+
+        Some(matched_path_regex)
     }
 
     fn matches_method(&self, method: HttpMethod) -> bool {
@@ -66,10 +126,59 @@ impl CompiledRule {
     }
 }
 
+struct RegexSetCollector {
+    patterns: Vec<String>,
+    index_by_pattern: HashMap<String, usize>,
+}
+
+impl RegexSetCollector {
+    fn new() -> Self {
+        Self {
+            patterns: Vec::new(),
+            index_by_pattern: HashMap::new(),
+        }
+    }
+
+    fn register(&mut self, anchored: String) -> usize {
+        if let Some(&idx) = self.index_by_pattern.get(&anchored) {
+            return idx;
+        }
+        let idx = self.patterns.len();
+        self.index_by_pattern.insert(anchored.clone(), idx);
+        self.patterns.push(anchored);
+        idx
+    }
+
+    fn build(self, kind: &str, case_insensitive: bool) -> Result<Option<RegexSet>, Error> {
+        if self.patterns.is_empty() {
+            return Ok(None);
+        }
+        let mut builder = RegexSetBuilder::new(&self.patterns);
+        builder.size_limit(MAX_REGEX_SIZE_BYTES);
+        builder.case_insensitive(case_insensitive);
+        builder
+            .build()
+            .map(Some)
+            .map_err(|err| Error::Validation(format!("invalid {kind} regex: {err}")))
+    }
+}
+
+fn anchor_regex(raw: &str, kind: &str) -> Result<String, Error> {
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return Err(Error::Validation(format!(
+            "{kind} regex {raw:?} must be non-empty and free of control characters"
+        )));
+    }
+    Ok(format!("^(?:{raw})$"))
+}
+
 /// Compiled, immutable, lock-free routing table for concurrent request matching.
 #[derive(Debug, Clone)]
 pub struct RoutingTable {
     rules: Vec<CompiledRule>,
+    host_regexes: Option<RegexSet>,
+    path_regexes: Option<RegexSet>,
+    header_regexes: HashMap<String, RegexSet>,
 }
 
 impl RoutingTable {
@@ -78,22 +187,47 @@ impl RoutingTable {
     /// # Errors
     ///
     /// Returns [`Error::Validation`] on empty/duplicate services, dangling service
-    /// references, empty/duplicate rule names, or invalid header matchers.
+    /// references, empty/duplicate rule names, or invalid header/regex matchers.
     pub fn compile(config: GatewayConfig) -> Result<Self, Error> {
         let services = index_services(config.services)?;
-        let mut table = Self {
-            rules: Vec::with_capacity(config.rules.len()),
-        };
+        let mut rules = Vec::with_capacity(config.rules.len());
         let mut seen_rule_names = HashSet::new();
+        let mut host_collector = RegexSetCollector::new();
+        let mut path_collector = RegexSetCollector::new();
+        let mut compiled_path_regexes: Vec<Arc<Regex>> = Vec::new();
+        let mut header_collectors: HashMap<String, RegexSetCollector> = HashMap::new();
 
         for rule in config.rules {
-            table.insert_rule(rule, &services, &mut seen_rule_names)?;
+            let compiled = compile_rule(
+                rule,
+                &services,
+                &mut seen_rule_names,
+                &mut host_collector,
+                &mut path_collector,
+                &mut compiled_path_regexes,
+                &mut header_collectors,
+            )?;
+            rules.push(compiled);
         }
 
         // Stable sort descending by priority so equal-priority rules preserve YAML declaration order.
-        table.rules.sort_by_key(|a| std::cmp::Reverse(a.priority));
+        rules.sort_by_key(|a| std::cmp::Reverse(a.priority));
 
-        Ok(table)
+        let host_regexes = host_collector.build("host", true)?;
+        let path_regexes = path_collector.build("path", false)?;
+        let mut header_regexes = HashMap::with_capacity(header_collectors.len());
+        for (name, collector) in header_collectors {
+            if let Some(set) = collector.build(&format!("header {name:?}"), false)? {
+                header_regexes.insert(name, set);
+            }
+        }
+
+        Ok(Self {
+            rules,
+            host_regexes,
+            path_regexes,
+            header_regexes,
+        })
     }
 
     /// Matches an incoming request against rules ordered by descending priority
@@ -114,21 +248,47 @@ impl RoutingTable {
         }
 
         let normalized_host = host.and_then(normalize_incoming_host);
+        let host_matches = normalized_host
+            .as_deref()
+            .and_then(|h| self.host_regexes.as_ref().map(|set| set.matches(h)));
+        let path_matches = self.path_regexes.as_ref().map(|set| set.matches(path));
+
+        let mut header_matches: HashMap<&str, Vec<regex::SetMatches>> = HashMap::new();
+        if !self.header_regexes.is_empty() {
+            for (name, val) in headers {
+                let lower = name.to_ascii_lowercase();
+                if let Some((key, set)) = self.header_regexes.get_key_value(&lower) {
+                    header_matches
+                        .entry(key.as_str())
+                        .or_default()
+                        .push(set.matches(val));
+                }
+            }
+        }
+
         let mut allowed_methods = BTreeSet::new();
 
         for rule in &self.rules {
-            if !rule.matches_non_method(path, normalized_host.as_deref(), headers) {
+            let Some(matched_path_regex) = rule.matches_non_method(
+                path,
+                normalized_host.as_deref(),
+                headers,
+                host_matches.as_ref(),
+                path_matches.as_ref(),
+                &header_matches,
+            ) else {
                 continue;
-            }
+            };
             if rule.matches_method(method) {
                 let outbound_method = rule.target.method.unwrap_or(method);
-                let outbound_path = rule.target.path.as_deref().unwrap_or(path);
+                let outbound_path =
+                    resolve_outbound_path(path, rule.target.path.as_deref(), matched_path_regex)?;
                 return Ok(ResolvedTarget {
                     rule_name: rule.rule_name.clone(),
                     service_name: rule.service_name.clone(),
                     method: outbound_method,
                     upstream_base_url: rule.upstream_base_url.clone(),
-                    upstream_path: rule.upstream_base_url.join_path(outbound_path),
+                    upstream_path: rule.upstream_base_url.join_path(&outbound_path),
                 });
             }
             for pattern in &rule.methods {
@@ -152,83 +312,171 @@ impl RoutingTable {
     pub fn route_count(&self) -> usize {
         self.rules.len()
     }
+}
 
-    fn insert_rule(
-        &mut self,
-        rule: RoutingRule,
-        services: &HashMap<String, UpstreamBaseUrl>,
-        seen_rule_names: &mut HashSet<String>,
-    ) -> Result<(), Error> {
-        let rule_name = rule.name.trim().to_owned();
-        if rule_name.is_empty() {
-            return Err(Error::Validation("rule name must not be empty".into()));
+fn resolve_outbound_path(
+    incoming_path: &str,
+    target_path: Option<&str>,
+    matched_path_regex: Option<&Arc<Regex>>,
+) -> Result<String, RouteMatchError> {
+    let Some(template) = target_path else {
+        return Ok(incoming_path.to_owned());
+    };
+    if template.contains('$')
+        && let Some(re) = matched_path_regex
+        && let Some(caps) = re.captures(incoming_path)
+    {
+        let mut expanded = String::with_capacity(template.len());
+        caps.expand(template, &mut expanded);
+        if validate_literal_path(&expanded, "expanded target.path").is_err() {
+            return Err(RouteMatchError::BadRequest);
         }
-        if !seen_rule_names.insert(rule_name.clone()) {
-            return Err(Error::Validation(format!(
-                "duplicate rule name {rule_name:?}"
-            )));
-        }
-
-        let service_name = rule.service.trim().to_owned();
-        let base_url = services.get(&service_name).ok_or_else(|| {
-            Error::Validation(format!(
-                "rule {rule_name:?} references unknown service {service_name:?}"
-            ))
-        })?;
-
-        let hosts = if rule.hosts.is_empty() {
-            vec![HostPattern::Any]
-        } else {
-            rule.hosts
-        };
-        let paths = if rule.paths.is_empty() {
-            vec![PathPattern::Any]
-        } else {
-            rule.paths
-        };
-        let methods = if rule.methods.is_empty() {
-            vec![MethodPattern::Any]
-        } else {
-            rule.methods
-        };
-        let headers = normalize_rule_headers(&rule_name, rule.headers)?;
-        let priority = rule
-            .priority
-            .unwrap_or_else(|| compute_priority(&hosts, &paths, &methods, &headers));
-
-        self.rules.push(CompiledRule {
-            rule_name,
-            priority,
-            service_name,
-            upstream_base_url: base_url.clone(),
-            hosts,
-            paths,
-            methods,
-            headers,
-            target: rule.target,
-        });
-        Ok(())
+        return Ok(expanded);
     }
+    Ok(template.to_owned())
+}
+
+fn compile_rule(
+    rule: RoutingRule,
+    services: &HashMap<String, UpstreamBaseUrl>,
+    seen_rule_names: &mut HashSet<String>,
+    host_collector: &mut RegexSetCollector,
+    path_collector: &mut RegexSetCollector,
+    compiled_path_regexes: &mut Vec<Arc<Regex>>,
+    header_collectors: &mut HashMap<String, RegexSetCollector>,
+) -> Result<CompiledRule, Error> {
+    let rule_name = rule.name.trim().to_owned();
+    if rule_name.is_empty() {
+        return Err(Error::Validation("rule name must not be empty".into()));
+    }
+    if !seen_rule_names.insert(rule_name.clone()) {
+        return Err(Error::Validation(format!(
+            "duplicate rule name {rule_name:?}"
+        )));
+    }
+
+    let service_name = rule.service.trim().to_owned();
+    let base_url = services.get(&service_name).ok_or_else(|| {
+        Error::Validation(format!(
+            "rule {rule_name:?} references unknown service {service_name:?}"
+        ))
+    })?;
+
+    let hosts = if rule.hosts.is_empty() {
+        vec![HostPattern::Any]
+    } else {
+        rule.hosts
+    };
+    let paths = if rule.paths.is_empty() {
+        vec![PathPattern::Any]
+    } else {
+        rule.paths
+    };
+    let methods = if rule.methods.is_empty() {
+        vec![MethodPattern::Any]
+    } else {
+        rule.methods
+    };
+    let headers = normalize_rule_headers(&rule_name, rule.headers)?;
+    let priority = rule
+        .priority
+        .unwrap_or_else(|| compute_priority(&hosts, &paths, &methods, &headers));
+
+    let compiled_hosts = hosts
+        .into_iter()
+        .map(|h| match h {
+            HostPattern::Any => Ok(CompiledHostPattern::Any),
+            HostPattern::Exact(s) => Ok(CompiledHostPattern::Exact(s)),
+            HostPattern::Regex(raw) => {
+                let anchored = anchor_regex(&raw, "host")?;
+                let set_idx = host_collector.register(anchored);
+                Ok(CompiledHostPattern::Regex { set_idx })
+            }
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+
+    let compiled_paths = paths
+        .into_iter()
+        .map(|p| match p {
+            PathPattern::Any => Ok(CompiledPathPattern::Any),
+            PathPattern::Exact(s) => Ok(CompiledPathPattern::Exact(s)),
+            PathPattern::Regex(raw) => {
+                let anchored = anchor_regex(&raw, "path")?;
+                let set_idx = path_collector.register(anchored.clone());
+                let regex = if let Some(existing) = compiled_path_regexes.get(set_idx) {
+                    Arc::clone(existing)
+                } else {
+                    let compiled = RegexBuilder::new(&anchored)
+                        .size_limit(MAX_REGEX_SIZE_BYTES)
+                        .build()
+                        .map_err(|err| Error::Validation(format!("invalid path regex: {err}")))?;
+                    let arc = Arc::new(compiled);
+                    compiled_path_regexes.push(Arc::clone(&arc));
+                    arc
+                };
+                Ok(CompiledPathPattern::Regex { set_idx, regex })
+            }
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+
+    let compiled_headers = headers
+        .into_iter()
+        .map(|(name, val)| match val {
+            HeaderValuePattern::Exact(s) => Ok((name, CompiledHeaderPattern::Exact(s))),
+            HeaderValuePattern::Regex(raw) => {
+                let anchored = anchor_regex(&raw, &format!("header {name:?}"))?;
+                let set_idx = header_collectors
+                    .entry(name.clone())
+                    .or_insert_with(RegexSetCollector::new)
+                    .register(anchored);
+                Ok((name, CompiledHeaderPattern::Regex { set_idx }))
+            }
+        })
+        .collect::<Result<BTreeMap<_, _>, Error>>()?;
+
+    Ok(CompiledRule {
+        rule_name,
+        priority,
+        service_name,
+        upstream_base_url: base_url.clone(),
+        hosts: compiled_hosts,
+        paths: compiled_paths,
+        methods,
+        headers: compiled_headers,
+        target: rule.target,
+    })
 }
 
 fn compute_priority(
     hosts: &[HostPattern],
     paths: &[PathPattern],
     methods: &[MethodPattern],
-    headers: &BTreeMap<String, String>,
+    headers: &BTreeMap<String, HeaderValuePattern>,
 ) -> u32 {
     let mut points: u32 = 0;
 
     for host in hosts {
-        if let HostPattern::Exact(h) = host {
-            let chars = u32::try_from(h.chars().count()).unwrap_or(u32::MAX);
-            points = points.saturating_add(chars);
+        match host {
+            HostPattern::Exact(h) => {
+                let chars = u32::try_from(h.chars().count()).unwrap_or(u32::MAX);
+                points = points.saturating_add(chars);
+            }
+            HostPattern::Regex(_) => {
+                points = points.saturating_add(1);
+            }
+            HostPattern::Any => {}
         }
     }
     for path in paths {
-        if let PathPattern::Exact(p) = path {
-            let chars = u32::try_from(p.chars().count()).unwrap_or(u32::MAX);
-            points = points.saturating_add(chars);
+        match path {
+            PathPattern::Exact(p) => {
+                let chars = u32::try_from(p.chars().count()).unwrap_or(u32::MAX);
+                points = points.saturating_add(chars);
+            }
+            PathPattern::Regex(_) => {
+                points = points.saturating_add(1);
+            }
+            PathPattern::Any => {}
         }
     }
     for method in methods {
@@ -248,8 +496,8 @@ fn compute_priority(
 /// Returns [`Error::Validation`] if any header name/value is invalid or duplicated.
 pub fn normalize_rule_headers(
     rule_name: &str,
-    headers: BTreeMap<String, String>,
-) -> Result<BTreeMap<String, String>, Error> {
+    headers: BTreeMap<String, HeaderValuePattern>,
+) -> Result<BTreeMap<String, HeaderValuePattern>, Error> {
     let mut normalized = BTreeMap::new();
     for (raw_name, value) in headers {
         let trimmed = raw_name.trim();
@@ -261,7 +509,10 @@ pub fn normalize_rule_headers(
                 "rule {rule_name:?} has invalid header name {raw_name:?}"
             )));
         }
-        if value.chars().any(char::is_control) {
+        let raw_val = match &value {
+            HeaderValuePattern::Exact(v) | HeaderValuePattern::Regex(v) => v,
+        };
+        if raw_val.chars().any(char::is_control) {
             return Err(Error::Validation(format!(
                 "rule {rule_name:?} header {raw_name:?} has invalid control characters"
             )));
@@ -517,8 +768,8 @@ mod tests {
     #[test]
     fn matches_headers_with_case_insensitive_names_and_all_required() {
         let mut headers = BTreeMap::new();
-        headers.insert("X-Env".into(), "prod".into());
-        headers.insert("x-tier".into(), "gold".into());
+        headers.insert("X-Env".into(), HeaderValuePattern::Exact("prod".into()));
+        headers.insert("x-tier".into(), HeaderValuePattern::Exact("gold".into()));
 
         let table = compile_single(
             vec![sample_service("vip", "http://127.0.0.1:9001")],
@@ -570,7 +821,7 @@ mod tests {
     #[test]
     fn returns_405_with_allow_list_when_host_path_headers_match_but_method_disallowed() {
         let mut headers = BTreeMap::new();
-        headers.insert("foo".into(), "bar".into());
+        headers.insert("foo".into(), HeaderValuePattern::Exact("bar".into()));
 
         let table = compile_single(
             vec![sample_service("foo", "http://127.0.0.1:9002")],
@@ -640,7 +891,7 @@ mod tests {
         }
 
         let mut bad_name = BTreeMap::new();
-        bad_name.insert("bad name".into(), "val".into());
+        bad_name.insert("bad name".into(), HeaderValuePattern::Exact("val".into()));
         assert!(matches!(
             RoutingTable::compile(GatewayConfig {
                 services: vec![sample_service("foo", "http://127.0.0.1:9002")],
@@ -659,7 +910,10 @@ mod tests {
         ));
 
         let mut bad_val = BTreeMap::new();
-        bad_val.insert("x-test".into(), "bad\r\nval".into());
+        bad_val.insert(
+            "x-test".into(),
+            HeaderValuePattern::Exact("bad\r\nval".into()),
+        );
         assert!(matches!(
             RoutingTable::compile(GatewayConfig {
                 services: vec![sample_service("foo", "http://127.0.0.1:9002")],
@@ -964,7 +1218,7 @@ mod tests {
     #[test]
     fn point_system_prioritizes_more_specific_rule_declared_later() {
         let mut headers = BTreeMap::new();
-        headers.insert("x-env".into(), "prod".into());
+        headers.insert("x-env".into(), HeaderValuePattern::Exact("prod".into()));
 
         let table = compile_single(
             vec![
@@ -1117,5 +1371,226 @@ mod tests {
             .match_request("/a", HttpMethod::Get, None, &[])
             .unwrap();
         assert_eq!(fallback.rule_name, "wildcard");
+    }
+
+    #[test]
+    fn matches_auto_anchored_regex_paths_hosts_and_headers() {
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "x-api-version".into(),
+            HeaderValuePattern::Regex(r"202[5-7]-\d{2}".into()),
+        );
+        let table = compile_single(
+            vec![sample_service("svc", "http://127.0.0.1:9001")],
+            vec![RoutingRule {
+                name: "regex-rule".into(),
+                priority: None,
+                hosts: vec![HostPattern::Regex(r"api-\d+\.example\.com".into())],
+                paths: vec![PathPattern::Regex(r"/v1/users/[0-9a-f]+".into())],
+                methods: vec![MethodPattern::Exact(HttpMethod::Get)],
+                headers,
+                service: "svc".into(),
+                target: TargetOverride::default(),
+            }],
+        );
+
+        let matched = table
+            .match_request(
+                "/v1/users/abc123",
+                HttpMethod::Get,
+                Some("API-42.example.com:8443"),
+                &[("X-Api-Version".into(), "2027-01".into())],
+            )
+            .unwrap();
+        assert_eq!(matched.rule_name, "regex-rule");
+
+        // Auto-anchoring must reject partial substring matches.
+        for (p, h, hdr) in [
+            ("/prefix/v1/users/abc123", "api-42.example.com", "2027-01"),
+            ("/v1/users/abc123/extra", "api-42.example.com", "2027-01"),
+            ("/v1/users/abc123", "evil-api-42.example.com", "2027-01"),
+            ("/v1/users/abc123", "api-42.example.com", "v2027-01"),
+        ] {
+            assert_eq!(
+                table
+                    .match_request(
+                        p,
+                        HttpMethod::Get,
+                        Some(h),
+                        &[("x-api-version".into(), hdr.into())],
+                    )
+                    .unwrap_err(),
+                RouteMatchError::NotFound,
+                "expected NotFound for partial match ({p}, {h}, {hdr})"
+            );
+        }
+    }
+
+    #[test]
+    fn expands_target_path_captures_on_winning_regex_rule() {
+        let table = compile_single(
+            vec![sample_service("svc", "http://127.0.0.1:9001/api")],
+            vec![RoutingRule {
+                name: "rewrite".into(),
+                priority: None,
+                hosts: vec![],
+                paths: vec![PathPattern::Regex(
+                    r"/v1/users/([0-9]+)/orders/([a-z]+)".into(),
+                )],
+                methods: vec![MethodPattern::Exact(HttpMethod::Get)],
+                headers: BTreeMap::new(),
+                service: "svc".into(),
+                target: TargetOverride::from_raw(None, Some("/v2/orders/$2/for/$1")).unwrap(),
+            }],
+        );
+
+        let matched = table
+            .match_request("/v1/users/42/orders/books", HttpMethod::Get, None, &[])
+            .unwrap();
+        assert_eq!(matched.upstream_path, "/api/v2/orders/books/for/42");
+    }
+
+    #[test]
+    fn rejects_invalid_regex_patterns_at_compile_time() {
+        let res = RoutingTable::compile(GatewayConfig {
+            services: vec![sample_service("svc", "http://127.0.0.1:9001")],
+            rules: vec![RoutingRule {
+                name: "bad-regex".into(),
+                priority: None,
+                hosts: vec![],
+                paths: vec![PathPattern::Regex("/v1/(unclosed".into())],
+                methods: vec![],
+                headers: BTreeMap::new(),
+                service: "svc".into(),
+                target: TargetOverride::default(),
+            }],
+        });
+        assert!(matches!(res, Err(Error::Validation(_))));
+    }
+
+    #[test]
+    fn prioritizes_exact_match_over_regex_match_when_priority_omitted() {
+        let regex_rule = RoutingRule {
+            name: "regex-users".into(),
+            priority: None,
+            hosts: vec![],
+            paths: vec![PathPattern::Regex(r"/users/.*".into())],
+            methods: vec![MethodPattern::Exact(HttpMethod::Get)],
+            headers: BTreeMap::new(),
+            service: "svc-a".into(),
+            target: TargetOverride::default(),
+        };
+        let exact_rule = RoutingRule {
+            name: "exact-users-me".into(),
+            priority: None,
+            hosts: vec![],
+            paths: vec![PathPattern::Exact("/users/me".into())],
+            methods: vec![MethodPattern::Exact(HttpMethod::Get)],
+            headers: BTreeMap::new(),
+            service: "svc-b".into(),
+            target: TargetOverride::default(),
+        };
+
+        let table = compile_single(
+            vec![
+                sample_service("svc-a", "http://127.0.0.1:9001"),
+                sample_service("svc-b", "http://127.0.0.1:9002"),
+            ],
+            vec![regex_rule, exact_rule],
+        );
+
+        let matched = table
+            .match_request("/users/me", HttpMethod::Get, None, &[])
+            .unwrap();
+        assert_eq!(matched.rule_name, "exact-users-me");
+    }
+
+    #[test]
+    fn rejects_unsafe_expanded_target_path_and_empty_or_control_regexes() {
+        // Control characters and empty regexes must fail compilation.
+        for bad in ["", "/v1/\nusers"] {
+            let res = RoutingTable::compile(GatewayConfig {
+                services: vec![sample_service("svc", "http://127.0.0.1:9001")],
+                rules: vec![RoutingRule {
+                    name: "bad".into(),
+                    priority: None,
+                    hosts: vec![],
+                    paths: vec![PathPattern::Regex(bad.into())],
+                    methods: vec![],
+                    headers: BTreeMap::new(),
+                    service: "svc".into(),
+                    target: TargetOverride::default(),
+                }],
+            });
+            assert!(matches!(res, Err(Error::Validation(_))));
+        }
+
+        // Capture expansion that produces an authority-confusion path `//...` must return BadRequest.
+        let table = compile_single(
+            vec![sample_service("svc", "http://127.0.0.1:9001")],
+            vec![RoutingRule {
+                name: "unsafe-expand".into(),
+                priority: None,
+                hosts: vec![],
+                paths: vec![PathPattern::Regex(r"/proxy(/.*)".into())],
+                methods: vec![MethodPattern::Exact(HttpMethod::Get)],
+                headers: BTreeMap::new(),
+                service: "svc".into(),
+                target: TargetOverride::from_raw(None, Some("/$1")).unwrap(),
+            }],
+        );
+        assert_eq!(
+            table
+                .match_request("/proxy/evil", HttpMethod::Get, None, &[])
+                .unwrap_err(),
+            RouteMatchError::BadRequest
+        );
+    }
+
+    #[test]
+    fn shares_regex_set_indices_across_multiple_rules() {
+        let mut h1 = BTreeMap::new();
+        h1.insert("x-ver".into(), HeaderValuePattern::Regex(r"v1\.\d+".into()));
+        let mut h2 = BTreeMap::new();
+        h2.insert("x-ver".into(), HeaderValuePattern::Regex(r"v2\.\d+".into()));
+
+        let table = compile_single(
+            vec![
+                sample_service("svc-1", "http://127.0.0.1:9001"),
+                sample_service("svc-2", "http://127.0.0.1:9002"),
+            ],
+            vec![
+                RoutingRule {
+                    name: "r1".into(),
+                    priority: None,
+                    hosts: vec![HostPattern::Regex(r".*\.example\.com".into())],
+                    paths: vec![PathPattern::Regex(r"/items/\d+".into())],
+                    methods: vec![MethodPattern::Exact(HttpMethod::Get)],
+                    headers: h1,
+                    service: "svc-1".into(),
+                    target: TargetOverride::default(),
+                },
+                RoutingRule {
+                    name: "r2".into(),
+                    priority: None,
+                    hosts: vec![HostPattern::Regex(r".*\.example\.com".into())],
+                    paths: vec![PathPattern::Regex(r"/items/\d+".into())],
+                    methods: vec![MethodPattern::Exact(HttpMethod::Get)],
+                    headers: h2,
+                    service: "svc-2".into(),
+                    target: TargetOverride::default(),
+                },
+            ],
+        );
+
+        let m2 = table
+            .match_request(
+                "/items/99",
+                HttpMethod::Get,
+                Some("app.example.com"),
+                &[("x-ver".into(), "v2.3".into())],
+            )
+            .unwrap();
+        assert_eq!(m2.rule_name, "r2");
     }
 }

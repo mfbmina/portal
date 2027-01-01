@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use portal_core::Error;
 use portal_core::gateway::model::{
-    GatewayConfig, HostPattern, MethodPattern, PathPattern, RoutingRule, ServiceTarget,
-    TargetOverride, UpstreamBaseUrl,
+    GatewayConfig, HeaderValuePattern, HostPattern, MethodPattern, PathPattern, RoutingRule,
+    ServiceTarget, TargetOverride, UpstreamBaseUrl,
 };
 use portal_core::gateway::normalize_rule_headers;
 use portal_core::gateway::ports::RouteConfigSource;
@@ -132,7 +132,12 @@ fn convert_rule(raw: RawRuleYaml) -> Result<RoutingRule, Error> {
             .collect::<Result<Vec<_>, Error>>()?
     };
 
-    let headers = normalize_rule_headers(&raw.name, raw.headers)?;
+    let raw_headers = raw
+        .headers
+        .into_iter()
+        .map(|(k, v)| (k, HeaderValuePattern::Exact(v)))
+        .collect();
+    let headers = normalize_rule_headers(&raw.name, raw_headers)?;
 
     let target = match raw.target {
         Some(t) => TargetOverride::from_raw(t.method.as_deref(), t.path.as_deref())?,

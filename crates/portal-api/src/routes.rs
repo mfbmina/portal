@@ -382,11 +382,11 @@ mod tests {
 
     #[tokio::test]
     async fn falls_back_to_uri_authority_when_host_header_is_absent() {
-        use portal_core::gateway::model::HostPattern;
+        use portal_core::gateway::model::{HeaderValuePattern, HostPattern};
 
         portal_runtime::testing::keep_callsites_live();
         let mut headers = BTreeMap::new();
-        headers.insert("foo".into(), "bar".into());
+        headers.insert("foo".into(), HeaderValuePattern::Exact("bar".into()));
 
         let table = Arc::new(
             RoutingTable::compile(GatewayConfig {

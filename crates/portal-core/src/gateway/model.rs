@@ -73,6 +73,8 @@ impl fmt::Display for HttpMethod {
 pub enum PathPattern {
     /// Matches an exact literal request path (e.g. `"/v1/users"`).
     Exact(String),
+    /// Matches an auto-anchored regular expression (`^(?:...)$`) against the request path.
+    Regex(String),
     /// Wildcard `"*"` matching any incoming request path.
     Any,
 }
@@ -82,8 +84,19 @@ pub enum PathPattern {
 pub enum HostPattern {
     /// Matches an exact lowercase hostname (ignoring any incoming `:port`).
     Exact(String),
+    /// Matches an auto-anchored regular expression (`^(?:...)$`) against the normalized host.
+    Regex(String),
     /// Wildcard `"*"` matching any incoming host (including absent `Host` header).
     Any,
+}
+
+/// Header value matcher for a routing rule.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum HeaderValuePattern {
+    /// Matches an exact literal header value.
+    Exact(String),
+    /// Matches an auto-anchored regular expression (`^(?:...)$`) against the header value.
+    Regex(String),
 }
 
 impl HostPattern {
@@ -319,8 +332,8 @@ pub struct RoutingRule {
     pub paths: Vec<PathPattern>,
     /// Normalized method patterns (defaults to `[MethodPattern::Any]` when omitted/empty).
     pub methods: Vec<MethodPattern>,
-    /// Required request headers (`lowercase_name -> exact_value`; empty matches any headers).
-    pub headers: BTreeMap<String, String>,
+    /// Required request headers (`lowercase_name -> value matcher`; empty matches any headers).
+    pub headers: BTreeMap<String, HeaderValuePattern>,
     /// Target service name (must exist in `services`).
     pub service: String,
     /// Optional outbound method/path overrides.
