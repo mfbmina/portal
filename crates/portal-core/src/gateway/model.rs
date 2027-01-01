@@ -1,5 +1,6 @@
 //! Pure domain models for `portal-core::gateway`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::Error;
@@ -74,6 +75,68 @@ pub enum PathPattern {
     Exact(String),
     /// Wildcard `"*"` matching any incoming request path.
     Any,
+}
+
+/// Host matcher for a routing rule.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum HostPattern {
+    /// Matches an exact lowercase hostname (ignoring any incoming `:port`).
+    Exact(String),
+    /// Wildcard `"*"` matching any incoming host (including absent `Host` header).
+    Any,
+}
+
+impl HostPattern {
+    /// Parses a host entry (`"*"` or a hostname without port, path, or whitespace).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Validation`] if `raw` is empty or contains invalid characters.
+    pub fn parse(raw: &str) -> Result<Self, Error> {
+        let trimmed = raw.trim();
+        if trimmed == "*" {
+            return Ok(Self::Any);
+        }
+        if trimmed.is_empty()
+            || trimmed.contains('/')
+            || trimmed.contains('?')
+            || trimmed.contains('#')
+            || trimmed.contains('\\')
+            || trimmed.contains('@')
+            || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(Error::Validation(format!(
+                "rule host {raw:?} is not a valid hostname"
+            )));
+        }
+        let is_bracketed_ipv6 = trimmed.starts_with('[') && trimmed.ends_with(']');
+        if !is_bracketed_ipv6 && trimmed.contains(':') {
+            return Err(Error::Validation(format!(
+                "rule host {raw:?} must not include a port"
+            )));
+        }
+        Ok(Self::Exact(trimmed.to_ascii_lowercase()))
+    }
+}
+
+/// Normalizes an incoming `Host` / `:authority` header value by stripping any `:port`
+/// suffix and converting to ASCII lowercase.
+#[must_use]
+pub fn normalize_incoming_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
+        let end = rest.find(']')?;
+        &trimmed[..=end + 1]
+    } else {
+        trimmed.split(':').next().unwrap_or(trimmed)
+    };
+    if host_only.is_empty() {
+        return None;
+    }
+    Some(host_only.to_ascii_lowercase())
 }
 
 impl PathPattern {
@@ -248,10 +311,14 @@ impl TargetOverride {
 pub struct RoutingRule {
     /// Mandatory unique rule name.
     pub name: String,
+    /// Normalized host patterns (defaults to `[HostPattern::Any]` when omitted/empty).
+    pub hosts: Vec<HostPattern>,
     /// Normalized path patterns (defaults to `[PathPattern::Any]` when omitted/empty).
     pub paths: Vec<PathPattern>,
     /// Normalized method patterns (defaults to `[MethodPattern::Any]` when omitted/empty).
     pub methods: Vec<MethodPattern>,
+    /// Required request headers (`lowercase_name -> exact_value`; empty matches any headers).
+    pub headers: BTreeMap<String, String>,
     /// Target service name (must exist in `services`).
     pub service: String,
     /// Optional outbound method/path overrides.
