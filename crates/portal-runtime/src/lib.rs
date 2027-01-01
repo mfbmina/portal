@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod http;
+pub mod http_telemetry;
 pub mod probes;
 pub mod readiness;
 pub mod shutdown;

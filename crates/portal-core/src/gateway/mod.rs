@@ -9,10 +9,10 @@ use std::sync::Arc;
 use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 
 use self::model::{
-    GatewayConfig, GatewayError, HeaderValuePattern, HostPattern, HttpMethod, IncomingRequest,
-    MethodPattern, PathPattern, ResolvedTarget, RouteMatchError, RoutingRule, ServiceTarget,
-    TargetOverride, UpstreamBaseUrl, UpstreamRequest, UpstreamResponse, normalize_incoming_host,
-    validate_literal_path,
+    ForwardedOutcome, GatewayConfig, GatewayError, HeaderValuePattern, HostPattern, HttpMethod,
+    IncomingRequest, MethodPattern, PathPattern, ResolvedTarget, RouteMatchError, RoutingRule,
+    ServiceTarget, TargetOverride, UpstreamBaseUrl, UpstreamRequest, UpstreamResponse,
+    normalize_incoming_host, validate_literal_path,
 };
 use self::ports::{GatewayDeps, UpstreamForwarder};
 use crate::Error;
@@ -582,13 +582,34 @@ impl<D> GatewayService<D> {
     where
         D: GatewayDeps<B>,
     {
-        let resolved = self.routing_table.match_request(
+        self.forward_request_with_rule(incoming).await.result
+    }
+
+    /// Matches an incoming request and forwards it upstream, returning the matched rule name
+    /// alongside the result for telemetry attribution.
+    pub async fn forward_request_with_rule<B: Send + 'static>(
+        &self,
+        incoming: IncomingRequest<B>,
+    ) -> ForwardedOutcome<B>
+    where
+        D: GatewayDeps<B>,
+    {
+        let resolved = match self.routing_table.match_request(
             &incoming.path,
             incoming.method,
             incoming.original_host.as_deref(),
             &incoming.headers,
-        )?;
+        ) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                return ForwardedOutcome {
+                    rule_name: None,
+                    result: Err(err.into()),
+                };
+            }
+        };
 
+        let rule_name = resolved.rule_name.clone();
         let request = UpstreamRequest {
             rule_name: resolved.rule_name,
             service_name: resolved.service_name,
@@ -603,7 +624,11 @@ impl<D> GatewayService<D> {
             body: incoming.body,
         };
 
-        self.deps.forwarder().forward(request).await
+        let result = self.deps.forwarder().forward(request).await;
+        ForwardedOutcome {
+            rule_name: Some(rule_name),
+            result,
+        }
     }
 }
 
@@ -1602,5 +1627,99 @@ mod tests {
             )
             .unwrap();
         assert_eq!(m2.rule_name, "r2");
+    }
+
+    #[tokio::test]
+    async fn forward_request_with_rule_returns_matched_rule_on_success_and_error() {
+        struct StubForwarder {
+            fail: bool,
+        }
+        #[async_trait::async_trait]
+        impl UpstreamForwarder<Vec<u8>> for StubForwarder {
+            async fn forward(
+                &self,
+                request: UpstreamRequest<Vec<u8>>,
+            ) -> Result<UpstreamResponse<Vec<u8>>, GatewayError> {
+                if self.fail {
+                    return Err(GatewayError::BadGateway("upstream down".to_owned()));
+                }
+                Ok(UpstreamResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: request.body,
+                })
+            }
+        }
+        struct StubDeps(StubForwarder);
+        impl GatewayDeps<Vec<u8>> for StubDeps {
+            type Forwarder = StubForwarder;
+            fn forwarder(&self) -> &Self::Forwarder {
+                &self.0
+            }
+        }
+
+        let rt = Arc::new(compile_single(
+            vec![sample_service("svc", "http://127.0.0.1:9001")],
+            vec![RoutingRule {
+                name: "users-get".to_owned(),
+                priority: None,
+                hosts: vec![],
+                paths: vec![PathPattern::Exact("/users".to_owned())],
+                methods: vec![MethodPattern::Exact(HttpMethod::Get)],
+                headers: std::collections::BTreeMap::new(),
+                service: "svc".to_owned(),
+                target: TargetOverride::default(),
+            }],
+        ));
+
+        let svc = GatewayService::new(rt.clone(), StubDeps(StubForwarder { fail: false }));
+        let outcome = svc
+            .forward_request_with_rule(IncomingRequest {
+                path: "/users".to_owned(),
+                raw_query: None,
+                method: HttpMethod::Get,
+                headers: vec![],
+                client_ip: None,
+                original_host: None,
+                original_proto: None,
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(outcome.rule_name.as_deref(), Some("users-get"));
+        assert_eq!(outcome.result.unwrap().status, 200);
+
+        let failing_svc = GatewayService::new(rt, StubDeps(StubForwarder { fail: true }));
+        let err_outcome = failing_svc
+            .forward_request_with_rule(IncomingRequest {
+                path: "/users".to_owned(),
+                raw_query: None,
+                method: HttpMethod::Get,
+                headers: vec![],
+                client_ip: None,
+                original_host: None,
+                original_proto: None,
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(err_outcome.rule_name.as_deref(), Some("users-get"));
+        assert!(matches!(
+            err_outcome.result,
+            Err(GatewayError::BadGateway(_))
+        ));
+
+        let miss_outcome = failing_svc
+            .forward_request_with_rule(IncomingRequest {
+                path: "/missing".to_owned(),
+                raw_query: None,
+                method: HttpMethod::Get,
+                headers: vec![],
+                client_ip: None,
+                original_host: None,
+                original_proto: None,
+                body: Vec::new(),
+            })
+            .await;
+        assert!(miss_outcome.rule_name.is_none());
+        assert_eq!(miss_outcome.result.unwrap_err(), GatewayError::NotFound);
     }
 }
