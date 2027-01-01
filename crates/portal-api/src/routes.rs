@@ -124,15 +124,12 @@ async fn proxy_request<D: GatewayDeps<ProxyBody> + 'static>(
                 .map(axum::http::uri::Authority::as_str)
         })
         .map(str::to_owned);
-    let headers = parts
-        .headers
-        .iter()
-        .filter_map(|(k, v)| {
-            v.to_str()
-                .ok()
-                .map(|s| (k.as_str().to_owned(), s.to_owned()))
-        })
-        .collect();
+    let mut headers = Vec::with_capacity(parts.headers.len());
+    for (k, v) in &parts.headers {
+        if let Ok(s) = v.to_str() {
+            headers.push((k.as_str().to_owned(), s.to_owned()));
+        }
+    }
 
     let incoming = IncomingRequest {
         path,
@@ -176,18 +173,19 @@ fn build_client_response(
     upstream: portal_core::gateway::model::UpstreamResponse<ProxyBody>,
 ) -> Response {
     let status = StatusCode::from_u16(upstream.status).unwrap_or(StatusCode::BAD_GATEWAY);
-    let mut builder = Response::builder().status(status);
+    let mut response = Response::new(Body::new(upstream.body));
+    *response.status_mut() = status;
+    let out_headers = response.headers_mut();
+    out_headers.reserve(upstream.headers.len());
     for (name, value) in upstream.headers {
         if let (Ok(hn), Ok(hv)) = (
             HeaderName::from_bytes(name.as_bytes()),
             HeaderValue::from_str(&value),
         ) {
-            builder = builder.header(hn, hv);
+            out_headers.append(hn, hv);
         }
     }
-    builder
-        .body(Body::new(upstream.body))
-        .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "bad_gateway", None))
+    response
 }
 
 fn map_gateway_error(err: GatewayError) -> Response {

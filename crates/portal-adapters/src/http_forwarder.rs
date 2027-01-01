@@ -1,6 +1,5 @@
 //! Connection-pooled, streaming HTTP/HTTPS reverse-proxy adapter implementing [`UpstreamForwarder`].
 
-use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -344,14 +343,14 @@ const fn to_http_method(method: HttpMethod) -> Method {
     }
 }
 
-fn connection_header_tokens(headers: &[(String, String)]) -> HashSet<String> {
-    let mut tokens = HashSet::new();
+fn connection_header_tokens(headers: &[(String, String)]) -> Option<Vec<&str>> {
+    let mut tokens: Option<Vec<&str>> = None;
     for (name, val) in headers {
         if name.eq_ignore_ascii_case("connection") {
             for part in val.split(',') {
-                let token = part.trim().to_ascii_lowercase();
+                let token = part.trim();
                 if !token.is_empty() {
-                    tokens.insert(token);
+                    tokens.get_or_insert_with(Vec::new).push(token);
                 }
             }
         }
@@ -359,24 +358,27 @@ fn connection_header_tokens(headers: &[(String, String)]) -> HashSet<String> {
     tokens
 }
 
-fn is_hop_by_hop(lower_name: &str, extra_tokens: &HashSet<String>) -> bool {
-    HOP_BY_HOP_HEADERS.contains(&lower_name) || extra_tokens.contains(lower_name)
+fn is_hop_by_hop(name: &str, extra_tokens: Option<&[&str]>) -> bool {
+    HOP_BY_HOP_HEADERS
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(name))
+        || extra_tokens.is_some_and(|tokens| tokens.iter().any(|t| t.eq_ignore_ascii_case(name)))
 }
 
 fn copy_sanitized_request_headers(request: &UpstreamRequest<ProxyBody>, out: &mut http::HeaderMap) {
     let extra_hop = connection_header_tokens(&request.headers);
     let mut existing_xff: Option<String> = None;
+    out.reserve(request.headers.len());
 
     for (name, value) in &request.headers {
-        let lower = name.to_ascii_lowercase();
-        if lower == "host"
-            || lower == "x-forwarded-host"
-            || lower == "x-forwarded-proto"
-            || is_hop_by_hop(&lower, &extra_hop)
+        if name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("x-forwarded-host")
+            || name.eq_ignore_ascii_case("x-forwarded-proto")
+            || is_hop_by_hop(name, extra_hop.as_deref())
         {
             continue;
         }
-        if lower == "x-forwarded-for" {
+        if name.eq_ignore_ascii_case("x-forwarded-for") {
             existing_xff = Some(match existing_xff {
                 Some(prev) => format!("{prev}, {value}"),
                 None => value.clone(),
@@ -424,20 +426,28 @@ fn copy_sanitized_request_headers(request: &UpstreamRequest<ProxyBody>, out: &mu
 }
 
 fn sanitize_response_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
-    let raw_pairs: Vec<(String, String)> = headers
-        .iter()
-        .filter_map(|(k, v)| {
-            v.to_str()
-                .ok()
-                .map(|s| (k.as_str().to_owned(), s.to_owned()))
-        })
-        .collect();
-    let extra_hop = connection_header_tokens(&raw_pairs);
+    let mut extra_hop: Option<Vec<&str>> = None;
+    for val in headers.get_all(http::header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for part in s.split(',') {
+                let token = part.trim();
+                if !token.is_empty() {
+                    extra_hop.get_or_insert_with(Vec::new).push(token);
+                }
+            }
+        }
+    }
 
-    raw_pairs
-        .into_iter()
-        .filter(|(k, _)| !is_hop_by_hop(&k.to_ascii_lowercase(), &extra_hop))
-        .collect()
+    let mut sanitized = Vec::with_capacity(headers.len());
+    for (k, v) in headers {
+        if is_hop_by_hop(k.as_str(), extra_hop.as_deref()) {
+            continue;
+        }
+        if let Ok(s) = v.to_str() {
+            sanitized.push((k.as_str().to_owned(), s.to_owned()));
+        }
+    }
+    sanitized
 }
 
 #[cfg(test)]
@@ -848,5 +858,25 @@ mod tests {
             256,
         );
         assert!(forwarder.is_ok());
+    }
+
+    #[test]
+    fn sanitize_response_headers_skips_allocation_without_connection_and_strips_nominated() {
+        assert!(connection_header_tokens(&[]).is_none());
+
+        let mut map = http::HeaderMap::new();
+        map.insert("content-type", HeaderValue::from_static("application/json"));
+        map.insert("connection", HeaderValue::from_static("keep-alive, X-Hop"));
+        map.insert("x-hop", HeaderValue::from_static("secret"));
+        map.insert("x-keep", HeaderValue::from_static("ok"));
+
+        let sanitized = sanitize_response_headers(&map);
+        assert_eq!(
+            sanitized,
+            vec![
+                ("content-type".to_owned(), "application/json".to_owned()),
+                ("x-keep".to_owned(), "ok".to_owned()),
+            ]
+        );
     }
 }
