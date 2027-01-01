@@ -24,6 +24,7 @@ async-trait = "0.1"
 axum = "0.8"
 bytes = "1"
 config = { version = "0.15", default-features = false }
+criterion = "0.5"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
