@@ -181,6 +181,8 @@ fn anchor_regex(raw: &str, kind: &str) -> Result<String, Error> {
 #[derive(Debug, Clone)]
 pub struct RoutingTable {
     rules: Vec<CompiledRule>,
+    exact_path_rules: HashMap<String, Vec<usize>>,
+    dynamic_rules: Vec<usize>,
     host_regexes: Option<RegexSet>,
     path_regexes: Option<RegexSet>,
     header_regexes: HashMap<String, RegexSet>,
@@ -218,6 +220,28 @@ impl RoutingTable {
         // Stable sort descending by priority so equal-priority rules preserve YAML declaration order.
         rules.sort_by_key(|a| std::cmp::Reverse(a.priority));
 
+        let mut exact_path_rules: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut dynamic_rules = Vec::new();
+        for (idx, rule) in rules.iter().enumerate() {
+            let mut has_dynamic = false;
+            for pattern in &rule.paths {
+                match pattern {
+                    CompiledPathPattern::Exact(literal) => {
+                        let entry = exact_path_rules.entry(literal.clone()).or_default();
+                        if entry.last().copied() != Some(idx) {
+                            entry.push(idx);
+                        }
+                    }
+                    CompiledPathPattern::Any | CompiledPathPattern::Regex { .. } => {
+                        has_dynamic = true;
+                    }
+                }
+            }
+            if has_dynamic {
+                dynamic_rules.push(idx);
+            }
+        }
+
         let host_regexes = host_collector.build("host", true)?;
         let path_regexes = path_collector.build("path", false)?;
         let mut header_regexes = HashMap::with_capacity(header_collectors.len());
@@ -229,6 +253,8 @@ impl RoutingTable {
 
         Ok(Self {
             rules,
+            exact_path_rules,
+            dynamic_rules,
             host_regexes,
             path_regexes,
             header_regexes,
@@ -272,8 +298,19 @@ impl RoutingTable {
         }
 
         let mut allowed_methods = BTreeSet::new();
+        let exact_candidates = self
+            .exact_path_rules
+            .get(path)
+            .map_or(&[][..], Vec::as_slice);
+        let candidates = CandidateRules {
+            exact: exact_candidates,
+            dynamic: &self.dynamic_rules,
+            i: 0,
+            j: 0,
+        };
 
-        for rule in &self.rules {
+        for idx in candidates {
+            let rule = &self.rules[idx];
             let Some(matched_path_regex) = rule.matches_non_method(
                 path,
                 normalized_host.as_deref(),
@@ -316,6 +353,49 @@ impl RoutingTable {
     #[must_use]
     pub fn route_count(&self) -> usize {
         self.rules.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exact_path_index_len(&self) -> usize {
+        self.exact_path_rules.len()
+    }
+}
+
+struct CandidateRules<'a> {
+    exact: &'a [usize],
+    dynamic: &'a [usize],
+    i: usize,
+    j: usize,
+}
+
+impl Iterator for CandidateRules<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match (self.exact.get(self.i), self.dynamic.get(self.j)) {
+            (Some(&e), Some(&d)) if e < d => {
+                self.i += 1;
+                Some(e)
+            }
+            (Some(&e), Some(&d)) if d < e => {
+                self.j += 1;
+                Some(d)
+            }
+            (Some(&e), Some(_)) => {
+                self.i += 1;
+                self.j += 1;
+                Some(e)
+            }
+            (Some(&e), None) => {
+                self.i += 1;
+                Some(e)
+            }
+            (None, Some(&d)) => {
+                self.j += 1;
+                Some(d)
+            }
+            (None, None) => None,
+        }
     }
 }
 
@@ -1721,5 +1801,78 @@ mod tests {
             .await;
         assert!(miss_outcome.rule_name.is_none());
         assert_eq!(miss_outcome.result.unwrap_err(), GatewayError::NotFound);
+    }
+
+    #[test]
+    fn exact_path_index_preserves_precedence_and_405_across_100_rules() {
+        let mut rules = Vec::new();
+        for i in 0..100 {
+            rules.push(RoutingRule {
+                name: format!("exact-{i}"),
+                priority: None,
+                hosts: vec![],
+                paths: vec![PathPattern::Exact(format!("/svc/{i}"))],
+                methods: vec![MethodPattern::Exact(HttpMethod::Get)],
+                headers: BTreeMap::new(),
+                service: "svc".to_owned(),
+                target: TargetOverride::default(),
+            });
+        }
+        // Higher-priority regex override on /svc/42 for POST, plus a fallback wildcard.
+        rules.push(RoutingRule {
+            name: "regex-42-post".to_owned(),
+            priority: Some(200),
+            hosts: vec![],
+            paths: vec![PathPattern::Regex("^/svc/42$".to_owned())],
+            methods: vec![MethodPattern::Exact(HttpMethod::Post)],
+            headers: BTreeMap::new(),
+            service: "svc".to_owned(),
+            target: TargetOverride::default(),
+        });
+        rules.push(RoutingRule {
+            name: "fallback-get".to_owned(),
+            priority: Some(1),
+            hosts: vec![],
+            paths: vec![PathPattern::Any],
+            methods: vec![MethodPattern::Exact(HttpMethod::Get)],
+            headers: BTreeMap::new(),
+            service: "svc".to_owned(),
+            target: TargetOverride::default(),
+        });
+
+        let table = compile_single(
+            vec![ServiceTarget {
+                name: "svc".to_owned(),
+                url: UpstreamBaseUrl::parse("http://upstream:8080").unwrap(),
+            }],
+            rules,
+        );
+
+        assert_eq!(table.exact_path_index_len(), 100);
+
+        let hit = table
+            .match_request("/svc/42", HttpMethod::Get, None, &[])
+            .unwrap();
+        assert_eq!(hit.rule_name, "exact-42");
+
+        let post_hit = table
+            .match_request("/svc/42", HttpMethod::Post, None, &[])
+            .unwrap();
+        assert_eq!(post_hit.rule_name, "regex-42-post");
+
+        let err = table
+            .match_request("/svc/7", HttpMethod::Delete, None, &[])
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RouteMatchError::MethodNotAllowed {
+                allow: vec![HttpMethod::Get]
+            }
+        );
+
+        let fallback = table
+            .match_request("/unlisted", HttpMethod::Get, None, &[])
+            .unwrap();
+        assert_eq!(fallback.rule_name, "fallback-get");
     }
 }
