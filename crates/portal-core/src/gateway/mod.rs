@@ -5,11 +5,14 @@ pub mod ports;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use self::model::{
-    GatewayConfig, HttpMethod, MethodPattern, PathPattern, ResolvedTarget, RouteMatchError,
-    RoutingRule, ServiceTarget, TargetOverride, UpstreamBaseUrl, validate_literal_path,
+    GatewayConfig, GatewayError, HttpMethod, IncomingRequest, MethodPattern, PathPattern,
+    ResolvedTarget, RouteMatchError, RoutingRule, ServiceTarget, TargetOverride, UpstreamBaseUrl,
+    UpstreamRequest, UpstreamResponse, validate_literal_path,
 };
+use self::ports::{GatewayDeps, UpstreamForwarder};
 use crate::Error;
 
 #[derive(Debug, Clone)]
@@ -241,6 +244,57 @@ fn conflict_err(
     Error::Validation(format!(
         "rule {new_rule:?} conflicts with rule {existing_rule:?} on ({method}, {path})"
     ))
+}
+
+/// Stateless gateway request-dispatch service generic over [`GatewayDeps`].
+#[derive(Debug, Clone)]
+pub struct GatewayService<D> {
+    routing_table: Arc<RoutingTable>,
+    deps: D,
+}
+
+impl<D> GatewayService<D> {
+    /// Builds a [`GatewayService`] from a compiled [`RoutingTable`] and dependency bundle.
+    #[must_use]
+    pub fn new(routing_table: Arc<RoutingTable>, deps: D) -> Self {
+        Self {
+            routing_table,
+            deps,
+        }
+    }
+
+    /// Matches an incoming request against the routing table and forwards it upstream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GatewayError`] when matching fails or the upstream call fails.
+    pub async fn forward_request<B: Send + 'static>(
+        &self,
+        incoming: IncomingRequest<B>,
+    ) -> Result<UpstreamResponse<B>, GatewayError>
+    where
+        D: GatewayDeps<B>,
+    {
+        let resolved = self
+            .routing_table
+            .match_request(&incoming.path, incoming.method)?;
+
+        let request = UpstreamRequest {
+            rule_name: resolved.rule_name,
+            service_name: resolved.service_name,
+            method: resolved.method,
+            upstream_base_url: resolved.upstream_base_url,
+            upstream_path: resolved.upstream_path,
+            raw_query: incoming.raw_query,
+            headers: incoming.headers,
+            client_ip: incoming.client_ip,
+            original_host: incoming.original_host,
+            original_proto: incoming.original_proto,
+            body: incoming.body,
+        };
+
+        self.deps.forwarder().forward(request).await
+    }
 }
 
 #[cfg(test)]
@@ -524,5 +578,164 @@ mod tests {
             TargetOverride::from_raw(Some(""), Some("")).unwrap(),
             TargetOverride::default()
         );
+    }
+
+    #[test]
+    fn gateway_service_matches_rewrites_and_forwards_or_surfaces_errors() {
+        use std::sync::Mutex;
+
+        struct RecordedRequest {
+            rule_name: String,
+            service_name: String,
+            method: HttpMethod,
+            upstream_base_url: String,
+            upstream_path: String,
+            raw_query: Option<String>,
+            headers: Vec<(String, String)>,
+            client_ip: Option<String>,
+            original_host: Option<String>,
+            original_proto: Option<String>,
+        }
+
+        struct RecordingForwarder {
+            seen: Mutex<Vec<RecordedRequest>>,
+            fail_with: Option<GatewayError>,
+        }
+
+        #[async_trait::async_trait]
+        impl UpstreamForwarder<Vec<u8>> for RecordingForwarder {
+            async fn forward(
+                &self,
+                request: UpstreamRequest<Vec<u8>>,
+            ) -> Result<UpstreamResponse<Vec<u8>>, GatewayError> {
+                if let Some(err) = &self.fail_with {
+                    return Err(err.clone());
+                }
+                self.seen.lock().unwrap().push(RecordedRequest {
+                    rule_name: request.rule_name,
+                    service_name: request.service_name,
+                    method: request.method,
+                    upstream_base_url: request.upstream_base_url.as_str().to_owned(),
+                    upstream_path: request.upstream_path,
+                    raw_query: request.raw_query,
+                    headers: request.headers,
+                    client_ip: request.client_ip,
+                    original_host: request.original_host,
+                    original_proto: request.original_proto,
+                });
+                Ok(UpstreamResponse {
+                    status: 200,
+                    headers: vec![("x-upstream".into(), "ok".into())],
+                    body: request.body,
+                })
+            }
+        }
+
+        struct TestDeps {
+            forwarder: RecordingForwarder,
+        }
+
+        impl GatewayDeps<Vec<u8>> for TestDeps {
+            type Forwarder = RecordingForwarder;
+            fn forwarder(&self) -> &Self::Forwarder {
+                &self.forwarder
+            }
+        }
+
+        let table = Arc::new(compile_single(
+            vec![sample_service("users", "http://127.0.0.1:9001/api")],
+            vec![RoutingRule {
+                name: "legacy-users".into(),
+                paths: vec![PathPattern::Exact("/legacy".into())],
+                methods: vec![MethodPattern::Exact(HttpMethod::Get)],
+                service: "users".into(),
+                target: TargetOverride::from_raw(Some("POST"), Some("/v2/users")).unwrap(),
+            }],
+        ));
+
+        let svc = GatewayService::new(
+            table.clone(),
+            TestDeps {
+                forwarder: RecordingForwarder {
+                    seen: Mutex::new(Vec::new()),
+                    fail_with: None,
+                },
+            },
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let resp = rt
+            .block_on(svc.forward_request(IncomingRequest {
+                path: "/legacy".into(),
+                raw_query: Some("a=1&b=2".into()),
+                method: HttpMethod::Get,
+                headers: vec![("x-test".into(), "1".into())],
+                client_ip: Some("10.0.0.1".into()),
+                original_host: Some("api.portal.local".into()),
+                original_proto: Some("https".into()),
+                body: b"hello".to_vec(),
+            }))
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"hello");
+
+        let seen = svc.deps.forwarder.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].rule_name, "legacy-users");
+        assert_eq!(seen[0].service_name, "users");
+        assert_eq!(seen[0].method, HttpMethod::Post);
+        assert_eq!(seen[0].upstream_base_url, "http://127.0.0.1:9001/api");
+        assert_eq!(seen[0].upstream_path, "/api/v2/users");
+        assert_eq!(seen[0].raw_query.as_deref(), Some("a=1&b=2"));
+        assert_eq!(seen[0].headers, vec![("x-test".into(), "1".into())]);
+        assert_eq!(seen[0].client_ip.as_deref(), Some("10.0.0.1"));
+        assert_eq!(seen[0].original_host.as_deref(), Some("api.portal.local"));
+        assert_eq!(seen[0].original_proto.as_deref(), Some("https"));
+        drop(seen);
+
+        let err_405 = rt
+            .block_on(svc.forward_request(IncomingRequest {
+                path: "/legacy".into(),
+                raw_query: None,
+                method: HttpMethod::Delete,
+                headers: vec![],
+                client_ip: None,
+                original_host: None,
+                original_proto: None,
+                body: Vec::new(),
+            }))
+            .unwrap_err();
+        assert_eq!(
+            err_405,
+            GatewayError::MethodNotAllowed {
+                allow: vec![HttpMethod::Get]
+            }
+        );
+
+        let failing_svc = GatewayService::new(
+            table,
+            TestDeps {
+                forwarder: RecordingForwarder {
+                    seen: Mutex::new(Vec::new()),
+                    fail_with: Some(GatewayError::GatewayTimeout),
+                },
+            },
+        );
+        let err_504 = rt
+            .block_on(failing_svc.forward_request(IncomingRequest {
+                path: "/legacy".into(),
+                raw_query: None,
+                method: HttpMethod::Get,
+                headers: vec![],
+                client_ip: None,
+                original_host: None,
+                original_proto: None,
+                body: Vec::new(),
+            }))
+            .unwrap_err();
+        assert_eq!(err_504, GatewayError::GatewayTimeout);
     }
 }
