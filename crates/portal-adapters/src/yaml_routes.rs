@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use portal_core::Error;
 use portal_core::gateway::model::{
-    GatewayConfig, HeaderValuePattern, HostPattern, MethodPattern, PathPattern, RoutingRule,
-    RuleTimeouts, ServiceTarget, ServiceTimeouts, TargetOverride, UpgradeProtocol, UpstreamBaseUrl,
+    BalancerAlgorithm, DEFAULT_TARGET_WEIGHT, GatewayConfig, HeaderValuePattern, HostPattern,
+    MethodPattern, PathPattern, RoutingRule, RuleTimeouts, ServiceEndpoint, ServiceTarget,
+    ServiceTimeouts, TargetOverride, UpgradeProtocol, UpstreamBaseUrl,
 };
 use portal_core::gateway::normalize_rule_headers;
 use portal_core::gateway::ports::RouteConfigSource;
@@ -24,7 +25,12 @@ struct RawGatewayYaml {
 #[serde(deny_unknown_fields)]
 struct RawServiceYaml {
     name: String,
-    url: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    balancer: Option<String>,
+    #[serde(default)]
+    targets: Option<Vec<RawServiceTargetYaml>>,
     #[serde(default)]
     upgrades: Vec<String>,
     #[serde(default)]
@@ -40,6 +46,14 @@ struct RawServiceTimeoutsYaml {
     request: Option<u64>,
     #[serde(default)]
     idle: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawServiceTargetYaml {
+    url: String,
+    #[serde(default)]
+    weight: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,26 +135,7 @@ impl YamlRouteConfigSource {
         let services = raw
             .services
             .into_iter()
-            .map(|svc| {
-                let upgrades = svc
-                    .upgrades
-                    .iter()
-                    .map(|u| UpgradeProtocol::parse(u))
-                    .collect::<Result<Vec<_>, Error>>()?;
-                let timeouts =
-                    svc.timeouts
-                        .map_or_else(ServiceTimeouts::default, |t| ServiceTimeouts {
-                            connect: t.connect,
-                            request: t.request,
-                            idle: t.idle,
-                        });
-                Ok(ServiceTarget {
-                    name: svc.name,
-                    url: UpstreamBaseUrl::parse(&svc.url)?,
-                    upgrades,
-                    timeouts,
-                })
-            })
+            .map(convert_service)
             .collect::<Result<Vec<_>, Error>>()?;
 
         let rules = raw
@@ -151,6 +146,82 @@ impl YamlRouteConfigSource {
 
         Ok(GatewayConfig { services, rules })
     }
+}
+
+fn convert_service(raw: RawServiceYaml) -> Result<ServiceTarget, Error> {
+    let balancer = raw
+        .balancer
+        .as_deref()
+        .map(BalancerAlgorithm::parse)
+        .transpose()?
+        .unwrap_or_default();
+
+    let targets = match (raw.url, raw.targets) {
+        (Some(_), Some(_)) => {
+            return Err(Error::Validation(format!(
+                "service {:?} must specify either `url` or `targets`, not both",
+                raw.name
+            )));
+        }
+        (None, None) => {
+            return Err(Error::Validation(format!(
+                "service {:?} must specify `url` or `targets`",
+                raw.name
+            )));
+        }
+        (Some(url), None) => {
+            vec![ServiceEndpoint::with_default_weight(
+                UpstreamBaseUrl::parse(&url)?,
+            )]
+        }
+        (None, Some(raw_targets)) => {
+            if raw_targets.is_empty() {
+                return Err(Error::Validation(format!(
+                    "service {:?} `targets` must not be empty",
+                    raw.name
+                )));
+            }
+            raw_targets
+                .into_iter()
+                .map(|target| {
+                    let url = UpstreamBaseUrl::parse(&target.url)?;
+                    let weight = match target.weight {
+                        Some(w) => u32::try_from(w).map_err(|_| {
+                            Error::Validation(format!(
+                                "service {:?} target weight {w} must be between 1 and {}",
+                                raw.name,
+                                portal_core::gateway::model::MAX_TARGET_WEIGHT
+                            ))
+                        })?,
+                        None => DEFAULT_TARGET_WEIGHT,
+                    };
+                    ServiceEndpoint::new(url, weight)
+                })
+                .collect::<Result<Vec<_>, Error>>()?
+        }
+    };
+
+    let upgrades = raw
+        .upgrades
+        .iter()
+        .map(|u| UpgradeProtocol::parse(u))
+        .collect::<Result<Vec<_>, Error>>()?;
+
+    let timeouts = raw
+        .timeouts
+        .map_or_else(ServiceTimeouts::default, |t| ServiceTimeouts {
+            connect: t.connect,
+            request: t.request,
+            idle: t.idle,
+        });
+
+    Ok(ServiceTarget {
+        name: raw.name,
+        balancer,
+        targets,
+        upgrades,
+        timeouts,
+    })
 }
 
 fn convert_rule(raw: RawRuleYaml) -> Result<RoutingRule, Error> {
@@ -632,5 +703,72 @@ rules:
             YamlRouteConfigSource::parse_str(bad_field),
             Err(Error::Validation(_))
         ));
+    }
+
+    #[test]
+    fn parses_weighted_targets_and_balancer_while_preserving_single_url_compat() {
+        use portal_core::gateway::model::BalancerAlgorithm;
+
+        let yaml = r#"
+services:
+  - name: weighted-api
+    balancer: least_requests
+    targets:
+      - url: http://127.0.0.1:9001
+        weight: 200
+      - url: http://127.0.0.1:9002
+  - name: legacy-api
+    url: http://127.0.0.1:9003
+rules:
+  - name: catch-all
+    service: weighted-api
+"#;
+
+        let cfg = YamlRouteConfigSource::parse_str(yaml).unwrap();
+        assert_eq!(cfg.services.len(), 2);
+
+        let weighted = &cfg.services[0];
+        assert_eq!(weighted.name, "weighted-api");
+        assert_eq!(weighted.balancer, BalancerAlgorithm::LeastRequests);
+        assert_eq!(weighted.targets.len(), 2);
+        assert_eq!(weighted.targets[0].url.as_str(), "http://127.0.0.1:9001");
+        assert_eq!(weighted.targets[0].weight, 200);
+        assert_eq!(weighted.targets[1].url.as_str(), "http://127.0.0.1:9002");
+        assert_eq!(weighted.targets[1].weight, 100);
+
+        let legacy = &cfg.services[1];
+        assert_eq!(legacy.name, "legacy-api");
+        assert_eq!(legacy.balancer, BalancerAlgorithm::RoundRobin);
+        assert_eq!(legacy.targets.len(), 1);
+        assert_eq!(legacy.targets[0].url.as_str(), "http://127.0.0.1:9003");
+        assert_eq!(legacy.targets[0].weight, 100);
+    }
+
+    #[test]
+    fn rejects_invalid_service_targets_and_balancer_configurations() {
+        for invalid_yaml in [
+            // Both url and targets specified.
+            "services:\n  - name: s\n    url: http://127.0.0.1:9001\n    targets:\n      - url: http://127.0.0.1:9002\nrules: []\n",
+            // Neither url nor targets specified.
+            "services:\n  - name: s\nrules: []\n",
+            // Empty targets list.
+            "services:\n  - name: s\n    targets: []\nrules: []\n",
+            // Zero weight.
+            "services:\n  - name: s\n    targets:\n      - url: http://127.0.0.1:9001\n        weight: 0\nrules: []\n",
+            // Negative weight.
+            "services:\n  - name: s\n    targets:\n      - url: http://127.0.0.1:9001\n        weight: -5\nrules: []\n",
+            // Weight above 65535.
+            "services:\n  - name: s\n    targets:\n      - url: http://127.0.0.1:9001\n        weight: 70000\nrules: []\n",
+            // Unknown balancer.
+            "services:\n  - name: s\n    balancer: consistent_hash\n    targets:\n      - url: http://127.0.0.1:9001\nrules: []\n",
+            // Unknown field on target.
+            "services:\n  - name: s\n    targets:\n      - url: http://127.0.0.1:9001\n        extra: true\nrules: []\n",
+        ] {
+            let err = YamlRouteConfigSource::parse_str(invalid_yaml).unwrap_err();
+            assert!(
+                matches!(err, Error::Validation(_)),
+                "expected Validation error for:\n{invalid_yaml}"
+            );
+        }
     }
 }

@@ -317,12 +317,10 @@ mod tests {
         portal_runtime::testing::keep_callsites_live();
         let table = Arc::new(
             RoutingTable::compile(GatewayConfig {
-                services: vec![ServiceTarget {
-                    name: "users".into(),
-                    url: UpstreamBaseUrl::parse("http://127.0.0.1:9001").unwrap(),
-                    upgrades: vec![],
-                    timeouts: portal_core::gateway::model::ServiceTimeouts::default(),
-                }],
+                services: vec![ServiceTarget::single(
+                    "users",
+                    UpstreamBaseUrl::parse("http://127.0.0.1:9001").unwrap(),
+                )],
                 rules: vec![RoutingRule {
                     name: "users-get".into(),
                     priority: None,
@@ -454,12 +452,10 @@ mod tests {
 
         let table = Arc::new(
             RoutingTable::compile(GatewayConfig {
-                services: vec![ServiceTarget {
-                    name: "users".into(),
-                    url: UpstreamBaseUrl::parse("http://127.0.0.1:9001").unwrap(),
-                    upgrades: vec![],
-                    timeouts: portal_core::gateway::model::ServiceTimeouts::default(),
-                }],
+                services: vec![ServiceTarget::single(
+                    "users",
+                    UpstreamBaseUrl::parse("http://127.0.0.1:9001").unwrap(),
+                )],
                 rules: vec![RoutingRule {
                     name: "google-users".into(),
                     priority: None,

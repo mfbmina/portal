@@ -23,7 +23,11 @@ This document is the canonical specification for the YAML schema, validation rul
 ```yaml
 services:
   - name: <string>        # required, non-empty, unique
-    url: <string>         # required, http:// or https:// base URL
+    url: <string>         # required unless `targets` is set; http:// or https:// base URL
+    balancer: <string>    # optional, default: round_robin (round_robin | least_requests | random)
+    targets:              # required unless `url` is set; non-empty list of weighted targets
+      - url: <string>     # required, http:// or https:// base URL
+        weight: <u32>     # optional, default: 100 (1..=65535)
     upgrades: [<string>]  # optional, defaults to [] (e.g. ["websocket"])
     timeouts:             # optional, all values in milliseconds
       connect: <u64>      # optional, TCP/TLS connect timeout (ms); defaults to SERVICE_GATEWAY__TIMEOUTS__CONNECT
@@ -59,7 +63,9 @@ A non-empty list of upstream service definitions.
 | Field | Required | Type | Constraints & Semantics |
 |---|---|---|---|
 | `name` | **Yes** | `string` | Non-empty, unique across `services`. Referenced by `rules[].service`. |
-| `url` | **Yes** | `string` | Must use `http://` or `https://` with an explicit host. Must not contain embedded credentials (`user:pass@`), query strings (`?`), fragments (`#`), backslashes (`\`), or control characters. Trailing `/` is normalized. |
+| `url` | Conditional | `string` | Single-target shorthand (mutually exclusive with `targets`). Must use `http://` or `https://` with an explicit host. Must not contain embedded credentials (`user:pass@`), query strings (`?`), fragments (`#`), backslashes (`\`), or control characters. Trailing `/` is normalized. |
+| `balancer` | No | `string` | Load-balancing algorithm across `targets`: `round_robin` (default), `least_requests`, or `random`. |
+| `targets` | Conditional | `list<object>` | Non-empty list of weighted upstream targets (mutually exclusive with `url`). Each entry requires `url` (same constraints as `services[].url`) and accepts optional `weight` (`1..=65535`, defaults to `100`). |
 | `upgrades` | No | `list<string>` | Optional default HTTP upgrade protocols allowed for rules targeting this service (supported: `"websocket"`, case-insensitive). Omitting `upgrades` or setting `upgrades: []` disables upgrades by default. |
 | `timeouts` | No | `object` | Optional per-service timeouts in **milliseconds**: `connect` (`> 0`), `request` (`> connect`), and `idle` (`> 0`, default `30000`). Omitted fields inherit `SERVICE_GATEWAY__TIMEOUTS__*`. |
 
@@ -142,6 +148,25 @@ services:
 rules:
   - name: catch-all
     service: foo
+```
+
+### Weighted Multi-Target Service
+
+Distributes traffic across multiple weighted upstream endpoints using `least_requests`:
+
+<!-- portal:valid -->
+```yaml
+services:
+  - name: api
+    balancer: least_requests
+    targets:
+      - url: http://127.0.0.1:9001
+        weight: 200
+      - url: http://127.0.0.1:9002
+
+rules:
+  - name: api-catch-all
+    service: api
 ```
 
 ### Explicit Wildcard (`*`) and Empty `target`
