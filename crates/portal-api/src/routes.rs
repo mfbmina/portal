@@ -108,7 +108,12 @@ async fn proxy_request<D: GatewayDeps<ProxyBody> + 'static>(
     let peer_ip = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(addr)| addr.ip().to_string());
+        .map(|ConnectInfo(addr)| addr.ip().to_string())
+        .or_else(|| {
+            req.extensions()
+                .get::<ConnectInfo<portal_runtime::http::PeerAddr>>()
+                .map(|ConnectInfo(portal_runtime::http::PeerAddr(addr))| addr.ip().to_string())
+        });
 
     let (parts, body) = req.into_parts();
     let path = parts.uri.path().to_owned();
@@ -456,6 +461,9 @@ mod tests {
             .method("GET")
             .uri("http://google.com:8080/legacy/users")
             .header("Foo", "bar")
+            .extension(ConnectInfo(portal_runtime::http::PeerAddr(
+                "198.51.100.77:54321".parse().unwrap(),
+            )))
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();

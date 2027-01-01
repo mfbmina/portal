@@ -3,7 +3,6 @@
 pub mod config;
 pub mod routes;
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use portal_adapters::AdapterError;
@@ -110,8 +109,8 @@ async fn boot(cfg: ApiConfig) -> Result<(), Error> {
         cfg.gateway.request_timeout(),
     );
     let serve_result = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        portal_runtime::http::NoDelayListener::new(listener),
+        app.into_make_service_with_connect_info::<portal_runtime::http::PeerAddr>(),
     )
     .with_graceful_shutdown(portal_runtime::shutdown::signal())
     .await;
