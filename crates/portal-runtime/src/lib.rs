@@ -102,5 +102,14 @@ mod tests {
         })
         .await;
         assert!(matches!(err, Err(Error::Telemetry(_))));
+
+        let cfg = config::RuntimeConfig::defaults("portal-test")
+            .unwrap()
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        let ok_cfg: Result<(), Error> = run_with_config(&cfg, || async { Ok(()) }).await;
+        assert!(ok_cfg.is_ok());
     }
 }

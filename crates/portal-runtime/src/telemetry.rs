@@ -376,7 +376,15 @@ mod tests {
 
         let span = tracing::info_span!("test_request");
         let _entered = span.enter();
-        tracing::info!(route = "users", "handled request");
+        tracing::info!(
+            route = "users",
+            f = 1.5_f64,
+            i = -1_i64,
+            u = 2_u64,
+            b = true,
+            d = ?vec![1_u8],
+            "handled request"
+        );
 
         let output = String::from_utf8(writer.0.lock().unwrap().clone()).unwrap();
         let line: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
@@ -391,6 +399,11 @@ mod tests {
         assert_eq!(trace_id.len(), 32);
         assert_eq!(span_id.len(), 16);
         assert_eq!(line["fields"]["route"], "users");
+        assert_eq!(line["fields"]["f"], 1.5);
+        assert_eq!(line["fields"]["i"], -1);
+        assert_eq!(line["fields"]["u"], 2);
+        assert_eq!(line["fields"]["b"], true);
+        assert_eq!(line["fields"]["d"], "[1]");
         assert_eq!(line["fields"]["message"], "handled request");
     }
 
@@ -490,5 +503,37 @@ mod tests {
         assert!(!should_export_otel_log("hyper_util::client"));
         assert!(!should_export_otel_log("tower::buffer"));
         assert!(should_export_otel_log("portal_api::routes"));
+    }
+
+    #[tokio::test]
+    async fn build_otlp_providers_builds_and_flushes_on_drop() {
+        let resource = build_resource("portal-test", "local");
+        let guard = build_otlp_providers(resource).unwrap();
+        assert!(guard.tracer_provider.is_some());
+        assert!(guard.meter_provider.is_some());
+        assert!(guard.logger_provider.is_some());
+        drop(guard);
+    }
+
+    #[test]
+    fn json_log_falls_back_to_active_otel_context_without_tracing_otel_layer() {
+        use opentelemetry::trace::{SpanContext, TraceFlags, TraceState};
+
+        let writer = BufWriter::default();
+        let fmt_layer = build_fmt_layer(LogFormat::Json, writer.clone(), FmtSpan::NONE);
+        let subscriber = tracing_subscriber::registry().with(fmt_layer);
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let tid = TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap();
+        let sid = SpanId::from_hex("00f067aa0ba902b7").unwrap();
+        let sc = SpanContext::new(tid, sid, TraceFlags::SAMPLED, true, TraceState::default());
+        let cx = opentelemetry::Context::new().with_remote_span_context(sc);
+        let _otel_guard = cx.attach();
+
+        tracing::info!("remote context log");
+        let output = String::from_utf8(writer.0.lock().unwrap().clone()).unwrap();
+        let line: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
+        assert_eq!(line["trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(line["span_id"], "00f067aa0ba902b7");
     }
 }
