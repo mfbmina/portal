@@ -248,12 +248,10 @@ impl UpstreamForwarder<ProxyBody> for HyperForwarder {
                     "upstream_io"
                 };
                 call_guard.finish(Outcome::Failed(Some(code)));
-                tracing::warn!(%err, code, "upstream request failed");
                 return Err(GatewayError::BadGateway(format!("upstream error: {err}")));
             }
             Err(_) => {
                 call_guard.finish(Outcome::Failed(Some("timeout")));
-                tracing::warn!("upstream request timed out");
                 return Err(GatewayError::GatewayTimeout);
             }
         };
