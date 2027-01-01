@@ -28,19 +28,26 @@ struct RawServiceYaml {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RawMatcherYaml {
+    Exact(String),
+    Regex(String),
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRuleYaml {
     name: String,
     #[serde(default)]
     priority: Option<i64>,
     #[serde(default)]
-    hosts: Vec<String>,
+    hosts: Vec<RawMatcherYaml>,
     #[serde(default)]
-    paths: Vec<String>,
+    paths: Vec<RawMatcherYaml>,
     #[serde(default)]
     methods: Vec<String>,
     #[serde(default)]
-    headers: BTreeMap<String, String>,
+    headers: BTreeMap<String, RawMatcherYaml>,
     service: String,
     #[serde(default)]
     target: Option<RawTargetYaml>,
@@ -109,8 +116,11 @@ fn convert_rule(raw: RawRuleYaml) -> Result<RoutingRule, Error> {
         vec![HostPattern::Any]
     } else {
         raw.hosts
-            .iter()
-            .map(|h| HostPattern::parse(h))
+            .into_iter()
+            .map(|h| match h {
+                RawMatcherYaml::Exact(v) => HostPattern::parse(&v),
+                RawMatcherYaml::Regex(r) => Ok(HostPattern::Regex(r)),
+            })
             .collect::<Result<Vec<_>, Error>>()?
     };
 
@@ -118,8 +128,11 @@ fn convert_rule(raw: RawRuleYaml) -> Result<RoutingRule, Error> {
         vec![PathPattern::Any]
     } else {
         raw.paths
-            .iter()
-            .map(|p| PathPattern::parse(p))
+            .into_iter()
+            .map(|p| match p {
+                RawMatcherYaml::Exact(v) => PathPattern::parse(&v),
+                RawMatcherYaml::Regex(r) => Ok(PathPattern::Regex(r)),
+            })
             .collect::<Result<Vec<_>, Error>>()?
     };
 
@@ -135,7 +148,13 @@ fn convert_rule(raw: RawRuleYaml) -> Result<RoutingRule, Error> {
     let raw_headers = raw
         .headers
         .into_iter()
-        .map(|(k, v)| (k, HeaderValuePattern::Exact(v)))
+        .map(|(k, v)| {
+            let pat = match v {
+                RawMatcherYaml::Exact(s) => HeaderValuePattern::Exact(s),
+                RawMatcherYaml::Regex(r) => HeaderValuePattern::Regex(r),
+            };
+            (k, pat)
+        })
         .collect();
     let headers = normalize_rule_headers(&raw.name, raw_headers)?;
 
@@ -198,7 +217,8 @@ services:
     url: http://127.0.0.1:9002
 rules:
   - name: exact-override
-    paths: ["/legacy"]
+    paths:
+      - exact: "/legacy"
     methods: ["GET"]
     service: foo
     target:
@@ -280,11 +300,14 @@ services:
     url: http://127.0.0.1:9002
 rules:
   - name: legacy-users-search
-    paths: [/legacy/users]
-    hosts: [Google.COM]
+    paths:
+      - exact: /legacy/users
+    hosts:
+      - exact: Google.COM
     methods: [GET]
     headers:
-      Foo: bar
+      Foo:
+        exact: bar
     service: users-v2
     target:
       method: POST
@@ -332,8 +355,10 @@ services:
 rules:
   - name: dup-headers
     headers:
-      Foo: bar
-      foo: baz
+      Foo:
+        exact: bar
+      foo:
+        exact: baz
     service: foo
 "#;
         let err = YamlRouteConfigSource::parse_str(yaml).unwrap_err();
@@ -375,6 +400,56 @@ rules:
                 matches!(err, Error::Validation(_)),
                 "expected Validation error for priority {bad_prio}"
             );
+        }
+    }
+
+    #[test]
+    fn parses_strict_exact_and_regex_matchers_and_rejects_plain_strings() {
+        let yaml = r#"
+services:
+  - name: users-v2
+    url: http://127.0.0.1:9002
+rules:
+  - name: users-regex
+    hosts:
+      - regex: "api-[0-9]+\\.example\\.com"
+      - exact: "localhost"
+    paths:
+      - regex: "/v1/users/([0-9]+)"
+    methods: [GET]
+    headers:
+      x-env:
+        exact: "prod"
+      x-ver:
+        regex: "202[5-7]-[0-9]{2}"
+    service: users-v2
+    target:
+      path: "/v2/users/$1"
+"#;
+
+        let cfg = YamlRouteConfigSource::parse_str(yaml).unwrap();
+        let table = RoutingTable::compile(cfg).unwrap();
+        let matched = table
+            .match_request(
+                "/v1/users/42",
+                HttpMethod::Get,
+                Some("api-7.example.com:8443"),
+                &[
+                    ("X-Env".into(), "prod".into()),
+                    ("x-ver".into(), "2027-01".into()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(matched.upstream_path, "/v2/users/42");
+
+        // Plain strings without { exact: ... } / { regex: ... } must be rejected.
+        for legacy_yaml in [
+            "services:\n  - name: s\n    url: http://127.0.0.1:9002\nrules:\n  - name: r\n    paths: [\"/v1/users\"]\n    service: s\n",
+            "services:\n  - name: s\n    url: http://127.0.0.1:9002\nrules:\n  - name: r\n    hosts: [\"example.com\"]\n    service: s\n",
+            "services:\n  - name: s\n    url: http://127.0.0.1:9002\nrules:\n  - name: r\n    headers:\n      x-env: prod\n    service: s\n",
+        ] {
+            let err = YamlRouteConfigSource::parse_str(legacy_yaml).unwrap_err();
+            assert!(matches!(err, Error::Validation(_)));
         }
     }
 }

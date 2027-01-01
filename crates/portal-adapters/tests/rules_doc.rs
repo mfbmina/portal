@@ -219,6 +219,23 @@ fn docs_rules_examples_parse_compile_and_match_as_documented() {
         .match_request("/v1/users", HttpMethod::Get, None, &[])
         .expect("explicit higher priority rule should win");
     assert_eq!(prio_match.rule_name, "catch-all-override");
+
+    let (_, regex_table) = valid_tables
+        .iter()
+        .find(|(name, _)| name.as_deref() == Some("regex-and-captures"))
+        .expect(
+            "docs/rules.md must include a <!-- portal:valid name=\"regex-and-captures\" --> example",
+        );
+
+    let regex_match = regex_table
+        .match_request(
+            "/v1/users/42",
+            HttpMethod::Get,
+            Some("API-9.example.com:8443"),
+            &[("X-Ver".into(), "2027-01".into())],
+        )
+        .expect("regex host/path/header should match and expand $1");
+    assert_eq!(regex_match.upstream_path, "/v2/users/42");
 }
 
 #[test]
