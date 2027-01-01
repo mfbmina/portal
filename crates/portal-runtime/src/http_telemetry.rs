@@ -144,11 +144,8 @@ impl ServerCallGuard {
     fn finish(mut self, status: StatusCode, rule: &str, error_cause: Option<&str>) {
         self.finished = true;
         let latency = self.started.elapsed();
-        let outcome = if status.is_server_error() {
-            "failed"
-        } else {
-            "succeeded"
-        };
+        let is_failure = status.is_server_error() || error_cause.is_some();
+        let outcome = if is_failure { "failed" } else { "succeeded" };
         let status_code = i64::from(status.as_u16());
 
         self.span.record("rule", rule);
@@ -168,7 +165,7 @@ impl ServerCallGuard {
         let latency_ms = latency.as_secs_f64() * 1000.0;
         let _otel_guard = self.span.context().attach();
         self.span.in_scope(|| {
-            if status.is_server_error() {
+            if is_failure {
                 tracing::error!(
                     method = self.method,
                     rule,
@@ -579,5 +576,70 @@ mod tests {
         let req = Request::builder().uri("/echo").body(()).unwrap();
         let resp = wrapped.call(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn records_failed_outcome_when_error_cause_present_on_200() {
+        use tower::Service as _;
+
+        crate::testing::keep_callsites_live();
+        let reader = SharedReader(Arc::new(ManualReader::builder().build()));
+        let meter_provider = SdkMeterProvider::builder()
+            .with_reader(reader.clone())
+            .build();
+        let meter = meter_provider.meter("test");
+        let logs = LogCounter::default();
+        let subscriber = tracing_subscriber::registry().with(logs.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let mut app = Router::new()
+            .route(
+                "/pkg.Svc/Call",
+                axum::routing::post(|| async {
+                    let mut resp = Response::new(Body::empty());
+                    resp.extensions_mut()
+                        .insert(RuleLabel(Cow::Borrowed("grpc-rule")));
+                    resp.extensions_mut()
+                        .insert(ErrorCause("upstream_timeout".to_owned()));
+                    resp
+                }),
+            )
+            .layer(HttpTelemetryLayer::with_meter(&meter));
+
+        let resp = app
+            .call(Request::post("/pkg.Svc/Call").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let mut rm = ResourceMetrics {
+            resource: Resource::builder_empty().build(),
+            scope_metrics: Vec::new(),
+        };
+        reader.collect(&mut rm).unwrap();
+        let metric = rm
+            .scope_metrics
+            .iter()
+            .flat_map(|sm| sm.metrics.iter())
+            .find(|m| m.name == "http.server.request.duration")
+            .unwrap();
+        let hist = metric
+            .data
+            .as_any()
+            .downcast_ref::<Histogram<f64>>()
+            .unwrap();
+        assert!(
+            hist.data_points.iter().any(|dp| {
+                dp.attributes
+                    .iter()
+                    .any(|kv| kv.key.as_str() == "rule" && kv.value.as_str() == "grpc-rule")
+                    && dp
+                        .attributes
+                        .iter()
+                        .any(|kv| kv.key.as_str() == "outcome" && kv.value.as_str() == "failed")
+            }),
+            "expected outcome=failed when ErrorCause is present on 200 OK"
+        );
+        assert_eq!(logs.0.lock().unwrap().len(), 1);
     }
 }
