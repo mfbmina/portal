@@ -29,6 +29,10 @@ services:
       - url: <string>     # required, http:// or https:// base URL
         weight: <u32>     # optional, default: 100 (1..=65535)
     upgrades: [<string>]  # optional, defaults to [] (e.g. ["websocket"])
+    timeouts:             # optional, all values in milliseconds
+      connect: <u64>      # optional, TCP/TLS connect timeout (ms); defaults to SERVICE_GATEWAY__TIMEOUTS__CONNECT
+      request: <u64>      # optional, response-header TTFB timeout (ms); defaults to SERVICE_GATEWAY__TIMEOUTS__REQUEST
+      idle: <u64>         # optional, post-header inactivity timeout (ms); defaults to SERVICE_GATEWAY__TIMEOUTS__IDLE (30000)
 
 rules:
   - name: <string>        # required, non-empty, unique
@@ -43,6 +47,9 @@ rules:
       method: <string>    # optional, "" or omitted preserves incoming method
       path: <string>      # optional, "" or omitted preserves incoming path; supports $1/${name} captures
     upgrades: [<string>]  # optional; omitted inherits service.upgrades, [] disables, [websocket] overrides
+    timeouts:             # optional, all values in milliseconds (inherits service.timeouts when omitted)
+      request: <u64>      # optional, response-header TTFB timeout (ms)
+      idle: <u64>         # optional, post-header inactivity timeout (ms)
 ```
 
 ---
@@ -60,6 +67,7 @@ A non-empty list of upstream service definitions.
 | `balancer` | No | `string` | Load-balancing algorithm across `targets`: `round_robin` (default), `least_requests`, or `random`. |
 | `targets` | Conditional | `list<object>` | Non-empty list of weighted upstream targets (mutually exclusive with `url`). Each entry requires `url` (same constraints as `services[].url`) and accepts optional `weight` (`1..=65535`, defaults to `100`). |
 | `upgrades` | No | `list<string>` | Optional default HTTP upgrade protocols allowed for rules targeting this service (supported: `"websocket"`, case-insensitive). Omitting `upgrades` or setting `upgrades: []` disables upgrades by default. |
+| `timeouts` | No | `object` | Optional per-service timeouts in **milliseconds**: `connect` (`> 0`), `request` (`> connect`), and `idle` (`> 0`, default `30000`). Omitted fields inherit `SERVICE_GATEWAY__TIMEOUTS__*`. |
 
 ### `rules` (required)
 
@@ -78,6 +86,7 @@ A list of routing rules evaluated against incoming HTTP requests.
 | `target.method` | No | `string` | Uppercase HTTP verb (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`). Omitting it or setting `""` preserves the incoming request method. |
 | `target.path` | No | `string` | Literal path starting with `/` (no `?`, `#`, `\`, `..`, or control characters). Supports `$1` / `${name}` capture expansion when matched via a `paths` `regex`. Omitting it or setting `""` preserves the incoming request path. |
 | `upgrades` | No | `list<string>` | Optional per-rule upgrade protocol override (supported: `"websocket"`, case-insensitive). When omitted, inherits `service.upgrades`. Setting `upgrades: []` explicitly disables upgrades on this rule even if the service enables them. |
+| `timeouts` | No | `object` | Optional per-rule timeout overrides in **milliseconds**: `request` (`> service.timeouts.connect`) and `idle` (`> 0`). Omitted fields inherit `service.timeouts`. |
 
 ---
 
