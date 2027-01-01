@@ -213,9 +213,10 @@ async fn spawn_gateway_with_upgrade_cfg(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let _ = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
+        let _ = portal_runtime::http::serve_with_connect_protocol(
+            portal_runtime::http::NoDelayListener::new(listener),
+            app,
+            std::future::pending(),
         )
         .await;
     });
@@ -305,4 +306,103 @@ async fn rejects_mixed_upgrade_headers_without_tunneling() {
         headers.starts_with("HTTP/1.1 426 Upgrade Required"),
         "mixed upgrade headers must not pass through as upgrade, got: {headers}"
     );
+}
+
+#[tokio::test]
+async fn h2_extended_connect_upgrades_websocket_to_http1_upstream() {
+    use http_body_util::BodyExt as _;
+
+    let upstream = spawn_ws_upstream(true, "400 Bad Request").await;
+    let yaml = format!(
+        "services:\n  - name: ws\n    url: http://{upstream}\n    upgrades: [websocket]\nrules:\n  - name: r\n    paths: [{{ exact: /ws }}]\n    methods: [GET]\n    service: ws\n"
+    );
+    let gw = spawn_gateway(&yaml).await;
+
+    let stream = TcpStream::connect(gw).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let mut req = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri("http://localhost/ws")
+        .body(
+            http_body_util::Empty::<bytes::Bytes>::new()
+                .map_err(|n| match n {})
+                .boxed_unsync(),
+        )
+        .unwrap();
+    req.extensions_mut()
+        .insert(hyper::ext::Protocol::from_static("websocket"));
+
+    let mut resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), http::StatusCode::OK);
+
+    let upgraded = hyper::upgrade::on(&mut resp).await.unwrap();
+    let mut io = hyper_util::rt::TokioIo::new(upgraded);
+    io.write_all(b"ping-from-h2").await.unwrap();
+
+    let mut buf = [0_u8; 32];
+    let n = tokio::time::timeout(Duration::from_secs(2), io.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"ping-from-h2");
+}
+
+#[tokio::test]
+async fn h2_plain_connect_and_unauthorized_extended_connect_are_rejected() {
+    use http_body_util::BodyExt as _;
+
+    let upstream = spawn_ws_upstream(true, "400 Bad Request").await;
+    let yaml = format!(
+        "services:\n  - name: ws\n    url: http://{upstream}\nrules:\n  - name: no-ws\n    paths: [{{ exact: /rest }}]\n    service: ws\n"
+    );
+    let gw = spawn_gateway(&yaml).await;
+
+    let stream = TcpStream::connect(gw).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    // 1. Plain CONNECT without :protocol must be rejected with 405 Method Not Allowed.
+    let plain_req = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri("http://localhost/rest")
+        .body(
+            http_body_util::Empty::<bytes::Bytes>::new()
+                .map_err(|n| match n {})
+                .boxed_unsync(),
+        )
+        .unwrap();
+    let plain_resp = sender.send_request(plain_req).await.unwrap();
+    assert_eq!(plain_resp.status(), http::StatusCode::METHOD_NOT_ALLOWED);
+
+    // 2. Extended CONNECT on a rule without upgrades must be rejected with 426 Upgrade Required.
+    let mut ext_req = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri("http://localhost/rest")
+        .body(
+            http_body_util::Empty::<bytes::Bytes>::new()
+                .map_err(|n| match n {})
+                .boxed_unsync(),
+        )
+        .unwrap();
+    ext_req
+        .extensions_mut()
+        .insert(hyper::ext::Protocol::from_static("websocket"));
+    let ext_resp = sender.send_request(ext_req).await.unwrap();
+    assert_eq!(ext_resp.status(), http::StatusCode::UPGRADE_REQUIRED);
 }

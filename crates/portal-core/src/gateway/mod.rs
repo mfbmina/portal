@@ -718,6 +718,7 @@ impl<D> GatewayService<D> {
             original_host: incoming.original_host,
             original_proto: incoming.original_proto,
             allowed_upgrades: resolved.allowed_upgrades,
+            requested_upgrade: incoming.requested_upgrade,
             body: incoming.body,
         };
 
@@ -1361,6 +1362,7 @@ mod tests {
                 original_host: Some("api.portal.local".into()),
                 original_proto: Some("https".into()),
                 body: b"hello".to_vec(),
+                requested_upgrade: None,
             }))
             .unwrap();
         assert_eq!(resp.status, 200);
@@ -1390,6 +1392,7 @@ mod tests {
                 original_host: None,
                 original_proto: None,
                 body: Vec::new(),
+                requested_upgrade: None,
             }))
             .unwrap_err();
         assert_eq!(
@@ -1418,6 +1421,7 @@ mod tests {
                 original_host: None,
                 original_proto: None,
                 body: Vec::new(),
+                requested_upgrade: None,
             }))
             .unwrap_err();
         assert_eq!(err_504, GatewayError::GatewayTimeout);
@@ -1872,6 +1876,7 @@ mod tests {
                 original_host: None,
                 original_proto: None,
                 body: Vec::new(),
+                requested_upgrade: None,
             })
             .await;
         assert_eq!(outcome.rule_name.as_deref(), Some("users-get"));
@@ -1888,6 +1893,7 @@ mod tests {
                 original_host: None,
                 original_proto: None,
                 body: Vec::new(),
+                requested_upgrade: None,
             })
             .await;
         assert_eq!(err_outcome.rule_name.as_deref(), Some("users-get"));
@@ -1906,6 +1912,7 @@ mod tests {
                 original_host: None,
                 original_proto: None,
                 body: Vec::new(),
+                requested_upgrade: None,
             })
             .await;
         assert!(miss_outcome.rule_name.is_none());

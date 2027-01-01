@@ -440,6 +440,8 @@ pub struct IncomingRequest<B> {
     pub original_host: Option<String>,
     /// Incoming scheme (`"http"` or `"https"`).
     pub original_proto: Option<String>,
+    /// Requested upgrade protocol from HTTP/2 Extended CONNECT (`:protocol`), if any.
+    pub requested_upgrade: Option<UpgradeProtocol>,
     /// Opaque streaming request body.
     pub body: B,
 }
@@ -469,6 +471,8 @@ pub struct UpstreamRequest<B> {
     pub original_proto: Option<String>,
     /// Effective upgrade protocols authorized for this request.
     pub allowed_upgrades: Vec<UpgradeProtocol>,
+    /// Requested upgrade protocol from HTTP/2 Extended CONNECT (`:protocol`), if any.
+    pub requested_upgrade: Option<UpgradeProtocol>,
     /// Opaque streaming request body.
     pub body: B,
 }

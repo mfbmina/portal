@@ -157,6 +157,7 @@ rules:
                         .map_err(|never| match never {})
                         .boxed_unsync(),
                     allowed_upgrades: vec![],
+                    requested_upgrade: None,
                 })
                 .await
                 .unwrap();
@@ -229,6 +230,7 @@ rules:
                     .map_err(|never| match never {})
                     .boxed_unsync(),
                 allowed_upgrades: vec![],
+                requested_upgrade: None,
             })
             .await
             .unwrap()
