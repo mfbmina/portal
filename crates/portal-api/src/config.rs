@@ -19,6 +19,8 @@ pub struct GatewaySettings {
     pub request_timeout_ms: u64,
     /// Maximum concurrent in-flight proxied requests before shedding load with 503.
     pub max_concurrent_requests: usize,
+    /// Maximum idle HTTP connections retained per upstream host.
+    pub upstream_pool_max_idle_per_host: usize,
 }
 
 impl GatewaySettings {
@@ -97,6 +99,11 @@ impl ApiConfig {
                 "max_concurrent_requests must be greater than 0".into(),
             ));
         }
+        if g.upstream_pool_max_idle_per_host == 0 {
+            return Err(ConfigError::Message(
+                "upstream_pool_max_idle_per_host must be greater than 0".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -108,7 +115,8 @@ impl ApiConfig {
             .set_default("gateway.upstream_connect_timeout_ms", 2_000_i64)?
             .set_default("gateway.upstream_timeout_ms", 15_000_i64)?
             .set_default("gateway.request_timeout_ms", 30_000_i64)?
-            .set_default("gateway.max_concurrent_requests", 1_024_i64)
+            .set_default("gateway.max_concurrent_requests", 1_024_i64)?
+            .set_default("gateway.upstream_pool_max_idle_per_host", 256_i64)
     }
 }
 
@@ -128,6 +136,7 @@ mod tests {
         assert_eq!(cfg.gateway.upstream_timeout_ms, 15_000);
         assert_eq!(cfg.gateway.request_timeout_ms, 30_000);
         assert_eq!(cfg.gateway.max_concurrent_requests, 1_024);
+        assert_eq!(cfg.gateway.upstream_pool_max_idle_per_host, 256);
     }
 
     #[test]
@@ -139,5 +148,9 @@ mod tests {
         let mut cfg2 = ApiConfig::defaults().unwrap();
         cfg2.gateway.max_concurrent_requests = 0;
         assert!(cfg2.validate().is_err());
+
+        let mut cfg3 = ApiConfig::defaults().unwrap();
+        cfg3.gateway.upstream_pool_max_idle_per_host = 0;
+        assert!(cfg3.validate().is_err());
     }
 }
