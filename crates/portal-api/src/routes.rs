@@ -40,6 +40,23 @@ pub fn router<D: GatewayDeps<ProxyBody> + 'static>(
     max_concurrent_requests: usize,
     request_timeout: Duration,
 ) -> Router {
+    router_with_telemetry(
+        gateway,
+        readiness,
+        max_concurrent_requests,
+        request_timeout,
+        HttpTelemetryLayer::new(),
+    )
+}
+
+/// Builds the full HTTP router using a caller-provided [`HttpTelemetryLayer`].
+pub fn router_with_telemetry<D: GatewayDeps<ProxyBody> + 'static>(
+    gateway: Arc<GatewayService<D>>,
+    readiness: Readiness,
+    max_concurrent_requests: usize,
+    request_timeout: Duration,
+    telemetry: HttpTelemetryLayer,
+) -> Router {
     let protection_layers = ServiceBuilder::new()
         .layer(HandleErrorLayer::new(|_err: BoxError| async {
             (
@@ -65,7 +82,7 @@ pub fn router<D: GatewayDeps<ProxyBody> + 'static>(
         ));
 
     api.merge(portal_runtime::probes::router(readiness))
-        .layer(HttpTelemetryLayer::new())
+        .layer(telemetry)
 }
 
 async fn openapi_spec() -> Response {

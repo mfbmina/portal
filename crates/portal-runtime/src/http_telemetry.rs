@@ -148,6 +148,7 @@ impl ServerCallGuard {
         );
 
         let latency_ms = latency.as_secs_f64() * 1000.0;
+        let _otel_guard = self.span.context().attach();
         self.span.in_scope(|| {
             if status.is_server_error() {
                 tracing::error!(
@@ -190,6 +191,7 @@ impl Drop for ServerCallGuard {
                 ],
             );
             let latency_ms = latency.as_secs_f64() * 1000.0;
+            let _otel_guard = self.span.context().attach();
             self.span.in_scope(|| {
                 tracing::warn!(
                     method = self.method,
@@ -228,14 +230,16 @@ where
             prop.extract(&HeaderExtractor(req.headers()))
         });
 
-        let span = tracing::info_span!(
-            "http.server.request",
-            http.request.method = method,
-            rule = tracing::field::Empty,
-            http.response.status_code = tracing::field::Empty,
-            outcome = tracing::field::Empty,
-        );
-        span.set_parent(parent_cx);
+        let span = {
+            let _parent_guard = parent_cx.attach();
+            tracing::info_span!(
+                "http.server.request",
+                http.request.method = method,
+                rule = tracing::field::Empty,
+                http.response.status_code = tracing::field::Empty,
+                outcome = tracing::field::Empty,
+            )
+        };
 
         let guard = ServerCallGuard {
             request_duration: self.request_duration.clone(),
