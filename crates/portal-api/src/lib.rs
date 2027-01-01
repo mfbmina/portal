@@ -102,11 +102,17 @@ async fn boot(cfg: ApiConfig) -> Result<(), Error> {
     let addr = listener.local_addr()?;
     tracing::info!(%addr, "portal-api listening");
 
-    let app = routes::router(
+    let telemetry = if cfg.gateway.http_telemetry_enabled {
+        portal_runtime::http_telemetry::HttpTelemetryLayer::new()
+    } else {
+        portal_runtime::http_telemetry::HttpTelemetryLayer::disabled()
+    };
+    let app = routes::router_with_telemetry(
         gateway,
         readiness,
         cfg.gateway.max_concurrent_requests,
         cfg.gateway.request_timeout(),
+        telemetry,
     );
     let serve_result = axum::serve(
         portal_runtime::http::NoDelayListener::new(listener),

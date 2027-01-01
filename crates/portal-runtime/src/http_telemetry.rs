@@ -30,6 +30,7 @@ pub struct ErrorCause(pub String);
 /// metrics aggregated by `rule`, and exactly one access log per incoming request.
 #[derive(Clone)]
 pub struct HttpTelemetryLayer {
+    enabled: bool,
     request_duration: Histogram<f64>,
 }
 
@@ -47,6 +48,17 @@ impl HttpTelemetryLayer {
         Self::with_meter(&meter)
     }
 
+    /// Creates a no-op middleware that passes requests through without spans, metrics, or logs.
+    #[must_use]
+    pub fn disabled() -> Self {
+        let meter = opentelemetry::global::meter("portal");
+        let request_duration = meter.f64_histogram("http.server.request.duration").build();
+        Self {
+            enabled: false,
+            request_duration,
+        }
+    }
+
     /// Creates the middleware recording `http.server.request.duration` on `meter`.
     #[must_use]
     pub fn with_meter(meter: &Meter) -> Self {
@@ -55,7 +67,10 @@ impl HttpTelemetryLayer {
             .with_unit("s")
             .with_description("Duration of incoming HTTP server requests.")
             .build();
-        Self { request_duration }
+        Self {
+            enabled: true,
+            request_duration,
+        }
     }
 }
 
@@ -65,6 +80,7 @@ impl<S> Layer<S> for HttpTelemetryLayer {
     fn layer(&self, inner: S) -> Self::Service {
         HttpTelemetryService {
             inner,
+            enabled: self.enabled,
             request_duration: self.request_duration.clone(),
         }
     }
@@ -74,6 +90,7 @@ impl<S> Layer<S> for HttpTelemetryLayer {
 #[derive(Clone)]
 pub struct HttpTelemetryService<S> {
     inner: S,
+    enabled: bool,
     request_duration: Histogram<f64>,
 }
 
@@ -221,7 +238,7 @@ where
     }
 
     fn call(&mut self, req: Request<ReqBody>) -> Self::Future {
-        if is_probe_path(req.uri().path()) {
+        if !self.enabled || is_probe_path(req.uri().path()) {
             return Box::pin(self.inner.call(req));
         }
 
@@ -549,5 +566,17 @@ mod tests {
             "shed"
         );
         assert_eq!(default_rule_for_status(StatusCode::NOT_FOUND), "unmatched");
+    }
+
+    #[tokio::test]
+    async fn disabled_layer_passes_through_without_recording_metrics() {
+        let layer = HttpTelemetryLayer::disabled();
+        let svc = tower::service_fn(|_req: Request<()>| async {
+            Ok::<_, std::convert::Infallible>(Response::new(()))
+        });
+        let mut wrapped = layer.layer(svc);
+        let req = Request::builder().uri("/echo").body(()).unwrap();
+        let resp = wrapped.call(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

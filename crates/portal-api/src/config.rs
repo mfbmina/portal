@@ -21,6 +21,8 @@ pub struct GatewaySettings {
     pub max_concurrent_requests: usize,
     /// Maximum idle HTTP connections retained per upstream host.
     pub upstream_pool_max_idle_per_host: usize,
+    /// Enables per-request HTTP telemetry (spans, RED metrics, and access logs).
+    pub http_telemetry_enabled: bool,
 }
 
 impl GatewaySettings {
@@ -116,7 +118,8 @@ impl ApiConfig {
             .set_default("gateway.upstream_timeout_ms", 15_000_i64)?
             .set_default("gateway.request_timeout_ms", 30_000_i64)?
             .set_default("gateway.max_concurrent_requests", 1_024_i64)?
-            .set_default("gateway.upstream_pool_max_idle_per_host", 256_i64)
+            .set_default("gateway.upstream_pool_max_idle_per_host", 256_i64)?
+            .set_default("gateway.http_telemetry_enabled", true)
     }
 }
 
@@ -137,6 +140,7 @@ mod tests {
         assert_eq!(cfg.gateway.request_timeout_ms, 30_000);
         assert_eq!(cfg.gateway.max_concurrent_requests, 1_024);
         assert_eq!(cfg.gateway.upstream_pool_max_idle_per_host, 256);
+        assert!(cfg.gateway.http_telemetry_enabled);
     }
 
     #[test]
