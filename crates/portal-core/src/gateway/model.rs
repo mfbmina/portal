@@ -274,15 +274,110 @@ impl UpstreamBaseUrl {
     }
 }
 
+/// Default weight assigned to an upstream target when omitted.
+pub const DEFAULT_TARGET_WEIGHT: u32 = 100;
+
+/// Maximum allowed weight for an upstream target.
+pub const MAX_TARGET_WEIGHT: u32 = 65_535;
+
+/// Load-balancing algorithm used to select among a service's upstream targets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum BalancerAlgorithm {
+    /// Smooth weighted round-robin selection.
+    #[default]
+    RoundRobin,
+    /// Weighted least-in-flight-requests selection.
+    LeastRequests,
+    /// Weighted pseudo-random selection.
+    Random,
+}
+
+impl BalancerAlgorithm {
+    /// Parses a load-balancing algorithm name (`"round_robin"`, `"least_requests"`, `"random"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Validation`] if `raw` is not a supported algorithm.
+    pub fn parse(raw: &str) -> Result<Self, Error> {
+        match raw.trim() {
+            "round_robin" => Ok(Self::RoundRobin),
+            "least_requests" => Ok(Self::LeastRequests),
+            "random" => Ok(Self::Random),
+            other => Err(Error::Validation(format!(
+                "unsupported balancer algorithm {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Validated upstream endpoint with a routing weight (`1..=65535`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceEndpoint {
+    /// Validated upstream base URL.
+    pub url: UpstreamBaseUrl,
+    /// Relative selection weight (`1..=65535`, defaults to `100`).
+    pub weight: u32,
+}
+
+impl ServiceEndpoint {
+    /// Validates that `weight` is within `1..=65535`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Validation`] if `weight` is `0` or exceeds `65535`.
+    pub fn validate_weight(weight: u32) -> Result<(), Error> {
+        if weight == 0 || weight > MAX_TARGET_WEIGHT {
+            return Err(Error::Validation(format!(
+                "target weight {weight} must be between 1 and {MAX_TARGET_WEIGHT}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Creates a validated [`ServiceEndpoint`] with `weight` in `1..=65535`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Validation`] if `weight` is `0` or exceeds `65535`.
+    pub fn new(url: UpstreamBaseUrl, weight: u32) -> Result<Self, Error> {
+        Self::validate_weight(weight)?;
+        Ok(Self { url, weight })
+    }
+
+    /// Creates a [`ServiceEndpoint`] with the default weight (`100`).
+    #[must_use]
+    pub const fn with_default_weight(url: UpstreamBaseUrl) -> Self {
+        Self {
+            url,
+            weight: DEFAULT_TARGET_WEIGHT,
+        }
+    }
+}
+
 /// Upstream service declaration (`services[]` in YAML).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceTarget {
     /// Unique service identifier referenced by `rules[].service`.
     pub name: String,
-    /// Validated upstream base URL.
-    pub url: UpstreamBaseUrl,
+    /// Load-balancing algorithm across `targets`.
+    pub balancer: BalancerAlgorithm,
+    /// Non-empty list of weighted upstream endpoints.
+    pub targets: Vec<ServiceEndpoint>,
     /// Default HTTP upgrade protocols allowed for rules targeting this service.
     pub upgrades: Vec<UpgradeProtocol>,
+}
+
+impl ServiceTarget {
+    /// Builds a single-target [`ServiceTarget`] with default balancer and weight.
+    #[must_use]
+    pub fn single(name: impl Into<String>, url: UpstreamBaseUrl) -> Self {
+        Self {
+            name: name.into(),
+            balancer: BalancerAlgorithm::default(),
+            targets: vec![ServiceEndpoint::with_default_weight(url)],
+            upgrades: vec![],
+        }
+    }
 }
 
 /// Supported HTTP upgrade protocols for L7 tunneling.

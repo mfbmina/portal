@@ -636,8 +636,14 @@ fn index_services(services: Vec<ServiceTarget>) -> Result<HashMap<String, Indexe
         if name.is_empty() {
             return Err(Error::Validation("service name must not be empty".into()));
         }
+        let first = svc.targets.first().ok_or_else(|| {
+            Error::Validation(format!("service {name:?} must declare at least one target"))
+        })?;
+        for endpoint in &svc.targets {
+            model::ServiceEndpoint::validate_weight(endpoint.weight)?;
+        }
         let indexed = IndexedService {
-            url: svc.url,
+            url: first.url.clone(),
             upgrades: svc.upgrades,
         };
         if map.insert(name.clone(), indexed).is_some() {
@@ -736,11 +742,7 @@ mod tests {
     use super::*;
 
     fn sample_service(name: &str, url: &str) -> ServiceTarget {
-        ServiceTarget {
-            name: name.to_owned(),
-            url: UpstreamBaseUrl::parse(url).unwrap(),
-            upgrades: vec![],
-        }
+        ServiceTarget::single(name, UpstreamBaseUrl::parse(url).unwrap())
     }
 
     fn compile_single(services: Vec<ServiceTarget>, rules: Vec<RoutingRule>) -> RoutingTable {
@@ -1960,11 +1962,10 @@ mod tests {
         });
 
         let table = compile_single(
-            vec![ServiceTarget {
-                name: "svc".to_owned(),
-                url: UpstreamBaseUrl::parse("http://upstream:8080").unwrap(),
-                upgrades: vec![],
-            }],
+            vec![ServiceTarget::single(
+                "svc",
+                UpstreamBaseUrl::parse("http://upstream:8080").unwrap(),
+            )],
             rules,
         );
 
@@ -1994,5 +1995,99 @@ mod tests {
             .match_request("/unlisted", HttpMethod::Get, None, &[])
             .unwrap();
         assert_eq!(fallback.rule_name, "fallback-get");
+    }
+
+    #[test]
+    fn parses_balancer_algorithm_and_rejects_unknown_values() {
+        assert_eq!(BalancerAlgorithm::default(), BalancerAlgorithm::RoundRobin);
+        assert_eq!(
+            BalancerAlgorithm::parse("round_robin").unwrap(),
+            BalancerAlgorithm::RoundRobin
+        );
+        assert_eq!(
+            BalancerAlgorithm::parse("least_requests").unwrap(),
+            BalancerAlgorithm::LeastRequests
+        );
+        assert_eq!(
+            BalancerAlgorithm::parse("random").unwrap(),
+            BalancerAlgorithm::Random
+        );
+        assert!(matches!(
+            BalancerAlgorithm::parse("sticky"),
+            Err(Error::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn compiles_weighted_targets_and_rejects_invalid_targets_or_weights() {
+        let table = RoutingTable::compile(GatewayConfig {
+            services: vec![ServiceTarget {
+                name: "api".into(),
+                balancer: BalancerAlgorithm::LeastRequests,
+                targets: vec![
+                    ServiceEndpoint::new(
+                        UpstreamBaseUrl::parse("http://127.0.0.1:9001").unwrap(),
+                        200,
+                    )
+                    .unwrap(),
+                    ServiceEndpoint::new(
+                        UpstreamBaseUrl::parse("http://127.0.0.1:9002").unwrap(),
+                        100,
+                    )
+                    .unwrap(),
+                ],
+                upgrades: vec![],
+            }],
+            rules: vec![rule(
+                "all",
+                vec![],
+                vec![],
+                "api",
+                TargetOverride::default(),
+            )],
+        })
+        .unwrap();
+        let resolved = table
+            .match_request("/health", HttpMethod::Get, None, &[])
+            .unwrap();
+        assert_eq!(resolved.upstream_base_url.as_str(), "http://127.0.0.1:9001");
+
+        // Empty targets must be rejected.
+        let empty = RoutingTable::compile(GatewayConfig {
+            services: vec![ServiceTarget {
+                name: "api".into(),
+                balancer: BalancerAlgorithm::RoundRobin,
+                targets: vec![],
+                upgrades: vec![],
+            }],
+            rules: vec![],
+        });
+        assert!(matches!(empty, Err(Error::Validation(_))));
+
+        // Zero or out-of-range weights must be rejected by both constructor and compiler.
+        assert!(matches!(
+            ServiceEndpoint::new(UpstreamBaseUrl::parse("http://127.0.0.1:9001").unwrap(), 0),
+            Err(Error::Validation(_))
+        ));
+        assert!(matches!(
+            ServiceEndpoint::new(
+                UpstreamBaseUrl::parse("http://127.0.0.1:9001").unwrap(),
+                65_536
+            ),
+            Err(Error::Validation(_))
+        ));
+        let invalid_struct_weight = RoutingTable::compile(GatewayConfig {
+            services: vec![ServiceTarget {
+                name: "api".into(),
+                balancer: BalancerAlgorithm::RoundRobin,
+                targets: vec![ServiceEndpoint {
+                    url: UpstreamBaseUrl::parse("http://127.0.0.1:9001").unwrap(),
+                    weight: 0,
+                }],
+                upgrades: vec![],
+            }],
+            rules: vec![],
+        });
+        assert!(matches!(invalid_struct_weight, Err(Error::Validation(_))));
     }
 }
