@@ -16,6 +16,7 @@ use self::model::{
     ServiceTarget, TargetOverride, UpgradeProtocol, UpstreamRequest, UpstreamResponse,
     normalize_incoming_host, validate_literal_path,
 };
+use self::model::{ResolvedTimeouts, RuleTimeouts, ServiceTimeouts};
 use self::ports::{GatewayDeps, UpstreamForwarder};
 use crate::Error;
 
@@ -53,6 +54,7 @@ struct CompiledRule {
     headers: BTreeMap<String, CompiledHeaderPattern>,
     target: TargetOverride,
     allowed_upgrades: Vec<UpgradeProtocol>,
+    timeouts: ResolvedTimeouts,
 }
 
 impl CompiledRule {
@@ -347,6 +349,7 @@ impl RoutingTable {
                     upstream_base_url: selected.url.clone(),
                     upstream_path: selected.url.join_path(&outbound_path),
                     allowed_upgrades: rule.allowed_upgrades.clone(),
+                    timeouts: rule.timeouts,
                 };
                 return Ok((resolved, selected.guard));
             }
@@ -370,6 +373,35 @@ impl RoutingTable {
     #[must_use]
     pub fn route_count(&self) -> usize {
         self.rules.len()
+    }
+
+    /// Returns the highest configured per-rule/service `request` timeout in milliseconds, if any.
+    #[must_use]
+    pub fn max_rule_request_timeout_ms(&self) -> Option<u64> {
+        self.rules.iter().filter_map(|r| r.timeouts.request).max()
+    }
+
+    /// Validates every compiled rule's effective `connect < request` against process defaults.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Validation`] if any rule has effective `connect >= request`.
+    pub fn validate_timeouts_against(
+        &self,
+        default_connect: u64,
+        default_request: u64,
+    ) -> Result<(), Error> {
+        for rule in &self.rules {
+            let connect = rule.timeouts.connect.unwrap_or(default_connect);
+            let request = rule.timeouts.request.unwrap_or(default_request);
+            if connect >= request {
+                return Err(Error::Validation(format!(
+                    "rule {:?} effective connect timeout ({connect} ms) must be less than request timeout ({request} ms)",
+                    rule.rule_name
+                )));
+            }
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -467,6 +499,8 @@ fn compile_rule(
     let allowed_upgrades = rule
         .upgrades
         .unwrap_or_else(|| indexed_service.upgrades.clone());
+    let timeouts =
+        resolve_and_validate_rule_timeouts(&rule_name, indexed_service.timeouts, rule.timeouts)?;
 
     let hosts = if rule.hosts.is_empty() {
         vec![HostPattern::Any]
@@ -551,7 +585,39 @@ fn compile_rule(
         headers: compiled_headers,
         target: rule.target,
         allowed_upgrades,
+        timeouts,
     })
+}
+
+fn validate_non_zero_timeout(value: Option<u64>, label: &str) -> Result<(), Error> {
+    if value == Some(0) {
+        return Err(Error::Validation(format!(
+            "{label} timeout must be greater than 0 ms"
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_and_validate_rule_timeouts(
+    rule_name: &str,
+    service: ServiceTimeouts,
+    rule: RuleTimeouts,
+) -> Result<ResolvedTimeouts, Error> {
+    validate_non_zero_timeout(rule.request, &format!("rule {rule_name:?} request"))?;
+    validate_non_zero_timeout(rule.idle, &format!("rule {rule_name:?} idle"))?;
+    let resolved = ResolvedTimeouts {
+        connect: service.connect,
+        request: rule.request.or(service.request),
+        idle: rule.idle.or(service.idle),
+    };
+    if let (Some(c), Some(r)) = (resolved.connect, resolved.request)
+        && c >= r
+    {
+        return Err(Error::Validation(format!(
+            "rule {rule_name:?} connect timeout ({c} ms) must be less than request timeout ({r} ms)"
+        )));
+    }
+    Ok(resolved)
 }
 
 fn compute_priority(
@@ -637,6 +703,7 @@ pub fn normalize_rule_headers(
 struct IndexedService {
     balancer: Arc<ServiceBalancer>,
     upgrades: Vec<UpgradeProtocol>,
+    timeouts: ServiceTimeouts,
 }
 
 fn index_services(services: Vec<ServiceTarget>) -> Result<HashMap<String, IndexedService>, Error> {
@@ -651,6 +718,16 @@ fn index_services(services: Vec<ServiceTarget>) -> Result<HashMap<String, Indexe
         if name.is_empty() {
             return Err(Error::Validation("service name must not be empty".into()));
         }
+        validate_non_zero_timeout(svc.timeouts.connect, &format!("service {name:?} connect"))?;
+        validate_non_zero_timeout(svc.timeouts.request, &format!("service {name:?} request"))?;
+        validate_non_zero_timeout(svc.timeouts.idle, &format!("service {name:?} idle"))?;
+        if let (Some(c), Some(r)) = (svc.timeouts.connect, svc.timeouts.request)
+            && c >= r
+        {
+            return Err(Error::Validation(format!(
+                "service {name:?} connect timeout ({c} ms) must be less than request timeout ({r} ms)"
+            )));
+        }
         if svc.targets.is_empty() {
             return Err(Error::Validation(format!(
                 "service {name:?} must declare at least one target"
@@ -662,6 +739,7 @@ fn index_services(services: Vec<ServiceTarget>) -> Result<HashMap<String, Indexe
         let indexed = IndexedService {
             balancer: Arc::new(ServiceBalancer::new(svc.balancer, svc.targets)),
             upgrades: svc.upgrades,
+            timeouts: svc.timeouts,
         };
         if map.insert(name.clone(), indexed).is_some() {
             return Err(Error::Validation(format!(
@@ -742,6 +820,7 @@ impl<D> GatewayService<D> {
             original_proto: incoming.original_proto,
             allowed_upgrades: resolved.allowed_upgrades,
             requested_upgrade: incoming.requested_upgrade,
+            timeouts: resolved.timeouts,
             body: incoming.body,
         };
 
@@ -783,6 +862,7 @@ mod tests {
             service: service.into(),
             target,
             upgrades: None,
+            timeouts: RuleTimeouts::default(),
         }
     }
 
@@ -858,6 +938,127 @@ mod tests {
             .match_request("/stream", HttpMethod::Get, None, &[])
             .unwrap();
         assert_eq!(opted_in.allowed_upgrades, vec![UpgradeProtocol::WebSocket]);
+    }
+
+    #[test]
+    fn resolves_service_and_rule_timeouts_and_validates_bounds() {
+        let mut svc = sample_service("llm", "http://127.0.0.1:9001");
+        svc.timeouts = ServiceTimeouts {
+            connect: Some(1_500),
+            request: Some(20_000),
+            idle: Some(45_000),
+        };
+
+        let inherit_rule = rule(
+            "inherit",
+            vec![PathPattern::parse("/chat").unwrap()],
+            vec![MethodPattern::Exact(HttpMethod::Post)],
+            "llm",
+            TargetOverride::default(),
+        );
+
+        let mut override_rule = rule(
+            "override",
+            vec![PathPattern::parse("/batch").unwrap()],
+            vec![MethodPattern::Exact(HttpMethod::Post)],
+            "llm",
+            TargetOverride::default(),
+        );
+        override_rule.timeouts = RuleTimeouts {
+            request: Some(60_000),
+            idle: Some(120_000),
+        };
+
+        let table = compile_single(vec![svc.clone()], vec![inherit_rule, override_rule]);
+        let hit1 = table
+            .match_request("/chat", HttpMethod::Post, None, &[])
+            .unwrap();
+        assert_eq!(
+            hit1.timeouts,
+            ResolvedTimeouts {
+                connect: Some(1_500),
+                request: Some(20_000),
+                idle: Some(45_000),
+            }
+        );
+
+        let hit2 = table
+            .match_request("/batch", HttpMethod::Post, None, &[])
+            .unwrap();
+        assert_eq!(
+            hit2.timeouts,
+            ResolvedTimeouts {
+                connect: Some(1_500),
+                request: Some(60_000),
+                idle: Some(120_000),
+            }
+        );
+
+        // Zero or inverted (connect >= request) must be rejected at compile time.
+        let mut bad_zero = svc.clone();
+        bad_zero.timeouts.idle = Some(0);
+        assert!(matches!(
+            RoutingTable::compile(GatewayConfig {
+                services: vec![bad_zero],
+                rules: vec![],
+            }),
+            Err(Error::Validation(_))
+        ));
+
+        let mut bad_inverted = svc;
+        bad_inverted.timeouts = ServiceTimeouts {
+            connect: Some(10_000),
+            request: Some(5_000),
+            idle: None,
+        };
+        assert!(matches!(
+            RoutingTable::compile(GatewayConfig {
+                services: vec![bad_inverted],
+                rules: vec![],
+            }),
+            Err(Error::Validation(_))
+        ));
+
+        // Mixed YAML override + process default validation and max_rule_request_timeout_ms.
+        assert_eq!(table.max_rule_request_timeout_ms(), Some(60_000));
+        assert!(table.validate_timeouts_against(2_000, 15_000).is_ok());
+
+        let mut partial_rule = rule(
+            "partial",
+            vec![PathPattern::parse("/partial").unwrap()],
+            vec![MethodPattern::Exact(HttpMethod::Get)],
+            "partial-svc",
+            TargetOverride::default(),
+        );
+        partial_rule.timeouts = RuleTimeouts {
+            request: Some(1_000),
+            idle: None,
+        };
+        let partial_table = compile_single(
+            vec![sample_service("partial-svc", "http://127.0.0.1:9002")],
+            vec![partial_rule],
+        );
+        assert!(matches!(
+            partial_table.validate_timeouts_against(2_000, 15_000),
+            Err(Error::Validation(_))
+        ));
+
+        let no_override_table = compile_single(
+            vec![sample_service("plain", "http://127.0.0.1:9002")],
+            vec![rule(
+                "plain",
+                vec![],
+                vec![],
+                "plain",
+                TargetOverride::default(),
+            )],
+        );
+        assert_eq!(no_override_table.max_rule_request_timeout_ms(), None);
+        assert!(
+            no_override_table
+                .validate_timeouts_against(2_000, 15_000)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -958,6 +1159,7 @@ mod tests {
                 service: "google".into(),
                 target: TargetOverride::default(),
                 upgrades: None,
+                timeouts: RuleTimeouts::default(),
             }],
         );
 
@@ -1007,6 +1209,7 @@ mod tests {
                 service: "vip".into(),
                 target: TargetOverride::default(),
                 upgrades: None,
+                timeouts: RuleTimeouts::default(),
             }],
         );
 
@@ -1063,6 +1266,7 @@ mod tests {
                 service: "foo".into(),
                 target: TargetOverride::default(),
                 upgrades: None,
+                timeouts: RuleTimeouts::default(),
             }],
         );
 
@@ -1131,6 +1335,7 @@ mod tests {
                     service: "foo".into(),
                     target: TargetOverride::default(),
                     upgrades: None,
+                    timeouts: RuleTimeouts::default(),
                 }],
             }),
             Err(Error::Validation(_))
@@ -1154,6 +1359,7 @@ mod tests {
                     service: "foo".into(),
                     target: TargetOverride::default(),
                     upgrades: None,
+                    timeouts: RuleTimeouts::default(),
                 }],
             }),
             Err(Error::Validation(_))
@@ -1484,6 +1690,7 @@ mod tests {
                     service: "specific".into(),
                     target: TargetOverride::default(),
                     upgrades: None,
+                    timeouts: RuleTimeouts::default(),
                 },
             ],
         );
@@ -1624,6 +1831,7 @@ mod tests {
                 service: "svc".into(),
                 target: TargetOverride::default(),
                 upgrades: None,
+                timeouts: RuleTimeouts::default(),
             }],
         );
 
@@ -1675,6 +1883,7 @@ mod tests {
                 service: "svc".into(),
                 target: TargetOverride::from_raw(None, Some("/v2/orders/$2/for/$1")).unwrap(),
                 upgrades: None,
+                timeouts: RuleTimeouts::default(),
             }],
         );
 
@@ -1699,6 +1908,7 @@ mod tests {
                     service: "svc".into(),
                     target: TargetOverride::default(),
                     upgrades: None,
+                    timeouts: RuleTimeouts::default(),
                 }],
             });
             assert!(
@@ -1720,6 +1930,7 @@ mod tests {
             service: "svc-a".into(),
             target: TargetOverride::default(),
             upgrades: None,
+            timeouts: RuleTimeouts::default(),
         };
         let exact_rule = RoutingRule {
             name: "exact-users-me".into(),
@@ -1731,6 +1942,7 @@ mod tests {
             service: "svc-b".into(),
             target: TargetOverride::default(),
             upgrades: None,
+            timeouts: RuleTimeouts::default(),
         };
 
         let table = compile_single(
@@ -1763,6 +1975,7 @@ mod tests {
                     service: "svc".into(),
                     target: TargetOverride::default(),
                     upgrades: None,
+                    timeouts: RuleTimeouts::default(),
                 }],
             });
             assert!(matches!(res, Err(Error::Validation(_))));
@@ -1781,6 +1994,7 @@ mod tests {
                 service: "svc".into(),
                 target: TargetOverride::from_raw(None, Some("/$1")).unwrap(),
                 upgrades: None,
+                timeouts: RuleTimeouts::default(),
             }],
         );
         assert_eq!(
@@ -1814,6 +2028,7 @@ mod tests {
                     service: "svc-1".into(),
                     target: TargetOverride::default(),
                     upgrades: None,
+                    timeouts: RuleTimeouts::default(),
                 },
                 RoutingRule {
                     name: "r2".into(),
@@ -1825,6 +2040,7 @@ mod tests {
                     service: "svc-2".into(),
                     target: TargetOverride::default(),
                     upgrades: None,
+                    timeouts: RuleTimeouts::default(),
                 },
             ],
         );
@@ -1881,6 +2097,7 @@ mod tests {
                 service: "svc".to_owned(),
                 target: TargetOverride::default(),
                 upgrades: None,
+                timeouts: RuleTimeouts::default(),
             }],
         ));
 
@@ -1952,6 +2169,7 @@ mod tests {
                 service: "svc".to_owned(),
                 target: TargetOverride::default(),
                 upgrades: None,
+                timeouts: RuleTimeouts::default(),
             });
         }
         // Higher-priority regex override on /svc/42 for POST, plus a fallback wildcard.
@@ -1965,6 +2183,7 @@ mod tests {
             service: "svc".to_owned(),
             target: TargetOverride::default(),
             upgrades: None,
+            timeouts: RuleTimeouts::default(),
         });
         rules.push(RoutingRule {
             name: "fallback-get".to_owned(),
@@ -1976,6 +2195,7 @@ mod tests {
             service: "svc".to_owned(),
             target: TargetOverride::default(),
             upgrades: None,
+            timeouts: RuleTimeouts::default(),
         });
 
         let table = compile_single(
@@ -2054,6 +2274,7 @@ mod tests {
                     .unwrap(),
                 ],
                 upgrades: vec![],
+                timeouts: ServiceTimeouts::default(),
             }],
             rules: vec![rule(
                 "all",
@@ -2076,6 +2297,7 @@ mod tests {
                 balancer: BalancerAlgorithm::RoundRobin,
                 targets: vec![],
                 upgrades: vec![],
+                timeouts: ServiceTimeouts::default(),
             }],
             rules: vec![],
         });
@@ -2102,6 +2324,7 @@ mod tests {
                     weight: 0,
                 }],
                 upgrades: vec![],
+                timeouts: ServiceTimeouts::default(),
             }],
             rules: vec![],
         });

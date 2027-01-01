@@ -331,6 +331,7 @@ mod tests {
                     service: "users".into(),
                     target: TargetOverride::default(),
                     upgrades: None,
+                    timeouts: portal_core::gateway::model::RuleTimeouts::default(),
                 }],
             })
             .unwrap(),
@@ -465,6 +466,7 @@ mod tests {
                     service: "users".into(),
                     target: TargetOverride::default(),
                     upgrades: None,
+                    timeouts: portal_core::gateway::model::RuleTimeouts::default(),
                 }],
             })
             .unwrap(),
