@@ -188,6 +188,25 @@ fn docs_rules_examples_parse_compile_and_match_as_documented() {
         method_restricted_table.match_request("/unknown", HttpMethod::Get, None, &[]),
         Err(RouteMatchError::NotFound)
     );
+
+    let (_, host_headers_table) = valid_tables
+        .iter()
+        .find(|(name, _)| name.as_deref() == Some("host-and-headers"))
+        .expect(
+            "docs/rules.md must include a <!-- portal:valid name=\"host-and-headers\" --> example",
+        );
+
+    let host_hdr_match = host_headers_table
+        .match_request(
+            "/legacy/users",
+            HttpMethod::Get,
+            Some("GOOGLE.COM:8080"),
+            &[("Foo".into(), "bar".into())],
+        )
+        .expect("host + case-insensitive header should match");
+    assert_eq!(host_hdr_match.rule_name, "legacy-users-search");
+    assert_eq!(host_hdr_match.method, HttpMethod::Post);
+    assert_eq!(host_hdr_match.upstream_path, "/v2/users/search");
 }
 
 #[test]
