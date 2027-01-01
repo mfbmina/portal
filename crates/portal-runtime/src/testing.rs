@@ -288,3 +288,43 @@ impl Recorder {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use opentelemetry::KeyValue;
+
+    use super::*;
+    use crate::config::LogFormat;
+
+    #[test]
+    fn recorder_captures_spans_metrics_and_correlated_logs() {
+        keep_callsites_live();
+        let recorder = Recorder::new(&LogConfig {
+            format: LogFormat::Json,
+            level: "info".to_owned(),
+            span_events: false,
+        });
+        let _guard = tracing::subscriber::set_default(recorder.subscriber());
+
+        let hist = recorder.meter().f64_histogram("test.duration").build();
+        hist.record(0.25, &[KeyValue::new("rule", "r1")]);
+
+        let span = tracing::info_span!("unit_span");
+        let _entered = span.enter();
+        tracing::info!("unit log");
+        drop(_entered);
+        drop(span);
+
+        assert_eq!(recorder.spans().len(), 1);
+        assert_eq!(recorder.otlp_log_trace_ids().len(), 1);
+        assert_eq!(recorder.json_logs().len(), 1);
+        let pts = recorder.histogram_points("test.duration");
+        assert_eq!(pts.len(), 1);
+        assert_eq!(pts[0].count, 1);
+        assert!(
+            pts[0]
+                .attributes
+                .contains(&("rule".to_owned(), "r1".to_owned()))
+        );
+    }
+}
