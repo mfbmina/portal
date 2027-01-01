@@ -9,6 +9,7 @@ use portal_core::gateway::model::{
     GatewayConfig, HostPattern, MethodPattern, PathPattern, RoutingRule, ServiceTarget,
     TargetOverride, UpstreamBaseUrl,
 };
+use portal_core::gateway::normalize_rule_headers;
 use portal_core::gateway::ports::RouteConfigSource;
 use serde::Deserialize;
 
@@ -31,9 +32,13 @@ struct RawServiceYaml {
 struct RawRuleYaml {
     name: String,
     #[serde(default)]
+    hosts: Vec<String>,
+    #[serde(default)]
     paths: Vec<String>,
     #[serde(default)]
     methods: Vec<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
     service: String,
     #[serde(default)]
     target: Option<RawTargetYaml>,
@@ -98,6 +103,15 @@ impl YamlRouteConfigSource {
 }
 
 fn convert_rule(raw: RawRuleYaml) -> Result<RoutingRule, Error> {
+    let hosts = if raw.hosts.is_empty() {
+        vec![HostPattern::Any]
+    } else {
+        raw.hosts
+            .iter()
+            .map(|h| HostPattern::parse(h))
+            .collect::<Result<Vec<_>, Error>>()?
+    };
+
     let paths = if raw.paths.is_empty() {
         vec![PathPattern::Any]
     } else {
@@ -116,6 +130,8 @@ fn convert_rule(raw: RawRuleYaml) -> Result<RoutingRule, Error> {
             .collect::<Result<Vec<_>, Error>>()?
     };
 
+    let headers = normalize_rule_headers(&raw.name, raw.headers)?;
+
     let target = match raw.target {
         Some(t) => TargetOverride::from_raw(t.method.as_deref(), t.path.as_deref())?,
         None => TargetOverride::default(),
@@ -123,10 +139,10 @@ fn convert_rule(raw: RawRuleYaml) -> Result<RoutingRule, Error> {
 
     Ok(RoutingRule {
         name: raw.name,
-        hosts: vec![HostPattern::Any],
+        hosts,
         paths,
         methods,
-        headers: BTreeMap::new(),
+        headers,
         service: raw.service,
         target,
     })
@@ -233,5 +249,73 @@ rules:
         let _ = tokio::fs::remove_file(&temp_file).await;
         assert_eq!(cfg.services.len(), 1);
         assert_eq!(cfg.rules.len(), 1);
+    }
+
+    #[test]
+    fn parses_hosts_and_case_insensitive_headers() {
+        let yaml = r#"
+services:
+  - name: users-v2
+    url: http://127.0.0.1:9002
+rules:
+  - name: legacy-users-search
+    paths: [/legacy/users]
+    hosts: [Google.COM]
+    methods: [GET]
+    headers:
+      Foo: bar
+    service: users-v2
+    target:
+      method: POST
+      path: /v2/users/search
+"#;
+
+        let cfg = YamlRouteConfigSource::parse_str(yaml).unwrap();
+        let table = RoutingTable::compile(cfg).unwrap();
+
+        let matched = table
+            .match_request(
+                "/legacy/users",
+                HttpMethod::Get,
+                Some("google.com:8080"),
+                &[("fOo".into(), "bar".into())],
+            )
+            .unwrap();
+        assert_eq!(matched.rule_name, "legacy-users-search");
+        assert_eq!(matched.method, HttpMethod::Post);
+        assert_eq!(matched.upstream_path, "/v2/users/search");
+
+        assert!(
+            table
+                .match_request(
+                    "/legacy/users",
+                    HttpMethod::Get,
+                    Some("other.com"),
+                    &[("foo".into(), "bar".into())],
+                )
+                .is_err()
+        );
+        assert!(
+            table
+                .match_request("/legacy/users", HttpMethod::Get, Some("google.com"), &[])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_case_colliding_header_keys_in_same_rule() {
+        let yaml = r#"
+services:
+  - name: foo
+    url: http://127.0.0.1:9002
+rules:
+  - name: dup-headers
+    headers:
+      Foo: bar
+      foo: baz
+    service: foo
+"#;
+        let err = YamlRouteConfigSource::parse_str(yaml).unwrap_err();
+        assert!(matches!(err, Error::Validation(_)));
     }
 }
