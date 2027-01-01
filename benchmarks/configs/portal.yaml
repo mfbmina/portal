@@ -1,6 +1,27 @@
 services:
   - name: echo
     url: http://upstream:8080
+  - name: echo-rr
+    balancer: round_robin
+    targets:
+      - url: http://upstream:8080
+        weight: 200
+      - url: http://upstream-2:8080
+        weight: 100
+  - name: echo-lr
+    balancer: least_requests
+    targets:
+      - url: http://upstream:8080
+        weight: 200
+      - url: http://upstream-2:8080
+        weight: 100
+  - name: echo-random
+    balancer: random
+    targets:
+      - url: http://upstream:8080
+        weight: 200
+      - url: http://upstream-2:8080
+        weight: 100
   - name: slow
     url: http://slow-upstream:8081
 
@@ -12,6 +33,24 @@ rules:
       - GET
       - POST
     service: echo
+  - name: echo-rr
+    paths:
+      - exact: "/echo-rr"
+    methods:
+      - GET
+    service: echo-rr
+  - name: echo-lr
+    paths:
+      - exact: "/echo-lr"
+    methods:
+      - GET
+    service: echo-lr
+  - name: echo-random
+    paths:
+      - exact: "/echo-random"
+    methods:
+      - GET
+    service: echo-random
   - name: slow
     paths:
       - exact: "/slow"

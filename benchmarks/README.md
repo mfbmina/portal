@@ -46,6 +46,24 @@ docker compose run --rm -e STRESS_MODE=shed k6 run /scripts/stress.js
 docker compose run --rm -e STRESS_MODE=timeout k6 run /scripts/stress.js
 ```
 
+## 4. Load Balancer Benchmarks
+
+Microbenchmarks (`criterion`) for `ServiceBalancer::select()` across 1, 3, 10, and 50 targets (single-threaded and 4-thread contention):
+
+```bash
+cargo bench -p portal-core
+```
+
+End-to-end weighted multi-upstream routes (`/echo-rr`, `/echo-lr`, `/echo-random` across `upstream` and `upstream-2` with `200:100` weights):
+
+```bash
+cd benchmarks
+docker compose up -d --build upstream upstream-2 portal
+docker compose run --rm oha -z 30s -c 128 --no-tui http://portal:8000/echo-rr
+docker compose run --rm oha -z 30s -c 128 --no-tui http://portal:8000/echo-lr
+docker compose run --rm oha -z 30s -c 128 --no-tui http://portal:8000/echo-random
+```
+
 ## Cleanup
 
 ```bash
