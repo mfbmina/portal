@@ -1,22 +1,27 @@
 //! Connection-pooled, streaming HTTP/HTTPS reverse-proxy adapter implementing [`UpstreamForwarder`].
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue};
-use http::{Method, Request, Uri};
-use http_body_util::BodyExt;
+use http::{Method, Request, StatusCode, Uri};
 use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Empty};
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::{TokioExecutor, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use opentelemetry::KeyValue;
-use opentelemetry::metrics::{Histogram, Meter};
+use opentelemetry::metrics::{Histogram, Meter, UpDownCounter};
 use opentelemetry::propagation::Injector;
-use portal_core::gateway::model::{GatewayError, HttpMethod, UpstreamRequest, UpstreamResponse};
+use portal_core::gateway::model::{
+    GatewayError, HttpMethod, UpgradeProtocol, UpstreamRequest, UpstreamResponse,
+};
 use portal_core::gateway::ports::UpstreamForwarder;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::AdapterError;
@@ -27,6 +32,57 @@ pub type BodyError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Type-erased streaming HTTP body used across the gateway data plane.
 pub type ProxyBody = UnsyncBoxBody<Bytes, BodyError>;
+
+/// HTTP body paired with an optional client-side [`hyper::upgrade::OnUpgrade`] handle.
+#[derive(Debug)]
+pub struct ForwardBody {
+    /// Streaming HTTP body.
+    pub body: ProxyBody,
+    /// Client upgrade future extracted from the incoming request, if `Connection: Upgrade` was sent.
+    pub on_upgrade: Option<hyper::upgrade::OnUpgrade>,
+}
+
+impl ForwardBody {
+    /// Wraps a [`ProxyBody`] with no upgrade handle.
+    #[must_use]
+    pub fn new(body: ProxyBody) -> Self {
+        Self {
+            body,
+            on_upgrade: None,
+        }
+    }
+
+    /// Wraps a [`ProxyBody`] with an optional client upgrade handle.
+    #[must_use]
+    pub fn with_upgrade(body: ProxyBody, on_upgrade: Option<hyper::upgrade::OnUpgrade>) -> Self {
+        Self { body, on_upgrade }
+    }
+}
+
+impl From<ProxyBody> for ForwardBody {
+    fn from(body: ProxyBody) -> Self {
+        Self::new(body)
+    }
+}
+
+/// Extracts a [`hyper::upgrade::OnUpgrade`] handle when the incoming request carries
+/// `Connection: upgrade` and an `Upgrade` header.
+pub fn extract_upgrade<B>(req: &mut http::Request<B>) -> Option<hyper::upgrade::OnUpgrade> {
+    let has_connection_upgrade = req
+        .headers()
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(has_upgrade_token);
+    let has_upgrade = has_connection_upgrade && req.headers().contains_key(http::header::UPGRADE);
+    has_upgrade.then(|| hyper::upgrade::on(req))
+}
+
+fn has_upgrade_token(header_val: &str) -> bool {
+    header_val
+        .split(',')
+        .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+}
 
 const HOP_BY_HOP_HEADERS: [&str; 8] = [
     "connection",
@@ -39,15 +95,24 @@ const HOP_BY_HOP_HEADERS: [&str; 8] = [
     "upgrade",
 ];
 
+const DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 256;
+const DEFAULT_UPGRADE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_MAX_CONCURRENT_UPGRADES: usize = 1_024;
+
 /// Pooled streaming HTTP/HTTPS client implementing [`UpstreamForwarder`].
 #[derive(Clone)]
 pub struct HyperForwarder {
     client: Client<hyper_rustls::HttpsConnector<HttpConnector>, ProxyBody>,
+    http1_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, ProxyBody>,
     upstream_timeout: Duration,
+    upgrade_idle_timeout: Duration,
+    max_concurrent_upgrades: usize,
+    upgrade_semaphore: Arc<Semaphore>,
+    shutdown: Option<watch::Receiver<bool>>,
     request_duration: Histogram<f64>,
+    upgrades_active: UpDownCounter<i64>,
+    upgrade_duration: Histogram<f64>,
 }
-
-const DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 256;
 
 impl HyperForwarder {
     /// Builds a connection-pooled HTTP/HTTPS forwarder with explicit connect and request timeouts.
@@ -114,35 +179,59 @@ impl HyperForwarder {
         upstream_timeout: Duration,
         pool_max_idle_per_host: usize,
     ) -> Result<Self, AdapterError> {
-        let mut http = HttpConnector::new();
-        http.enforce_http(false);
-        http.set_connect_timeout(Some(connect_timeout));
-        http.set_nodelay(true);
-
-        let provider = rustls::crypto::aws_lc_rs::default_provider();
-        let https = HttpsConnectorBuilder::new()
-            .with_provider_and_native_roots(provider)
-            .map_err(|err| AdapterError::Config(format!("failed to load native TLS roots: {err}")))?
-            .https_or_http()
-            .enable_http1()
-            .enable_http2()
-            .wrap_connector(http);
-
-        let client = Client::builder(TokioExecutor::new())
-            .pool_timer(TokioTimer::new())
-            .pool_idle_timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(pool_max_idle_per_host)
-            .build(https);
+        let client = build_http_client(connect_timeout, pool_max_idle_per_host, true)?;
+        // HTTP/1.1-only connector for `101 Switching Protocols` upgrades so `https://`
+        // upstreams never negotiate ALPN `h2` when an HTTP/1.1 upgrade is requested.
+        let http1_client = build_http_client(connect_timeout, pool_max_idle_per_host, false)?;
         let request_duration = meter
             .f64_histogram("http.client.request.duration")
             .with_unit("s")
             .with_description("Duration of outbound HTTP client requests to upstream services.")
             .build();
+        let upgrades_active = meter
+            .i64_up_down_counter("gateway.upgrades.active")
+            .with_description("Number of currently active upgraded L7 tunnels.")
+            .build();
+        let upgrade_duration = meter
+            .f64_histogram("gateway.upgrade.duration")
+            .with_unit("s")
+            .with_description("Duration of upgraded L7 tunnel sessions.")
+            .build();
         Ok(Self {
             client,
+            http1_client,
             upstream_timeout,
+            upgrade_idle_timeout: DEFAULT_UPGRADE_IDLE_TIMEOUT,
+            max_concurrent_upgrades: DEFAULT_MAX_CONCURRENT_UPGRADES,
+            upgrade_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_UPGRADES)),
+            shutdown: None,
             request_duration,
+            upgrades_active,
+            upgrade_duration,
         })
+    }
+
+    /// Configures idle timeout, concurrency cap, and graceful shutdown signal for upgraded tunnels.
+    #[must_use]
+    pub fn with_upgrade_config(
+        mut self,
+        upgrade_idle_timeout: Duration,
+        max_concurrent_upgrades: usize,
+        shutdown: watch::Receiver<bool>,
+    ) -> Self {
+        self.upgrade_idle_timeout = upgrade_idle_timeout;
+        self.max_concurrent_upgrades = max_concurrent_upgrades;
+        self.upgrade_semaphore = Arc::new(Semaphore::new(max_concurrent_upgrades));
+        self.shutdown = Some(shutdown);
+        self
+    }
+
+    /// Waits up to `timeout` for all active upgraded tunnels to finish closing.
+    pub async fn drain_upgrades(&self, timeout: Duration) {
+        let Ok(permits) = u32::try_from(self.max_concurrent_upgrades) else {
+            return;
+        };
+        let _ = tokio::time::timeout(timeout, self.upgrade_semaphore.acquire_many(permits)).await;
     }
 
     fn record_metric(
@@ -221,7 +310,7 @@ impl Injector for HeaderInjector<'_> {
 }
 
 #[async_trait]
-impl UpstreamForwarder<ProxyBody> for HyperForwarder {
+impl UpstreamForwarder<ForwardBody> for HyperForwarder {
     #[tracing::instrument(
         name = "http_forwarder.forward",
         skip_all,
@@ -234,8 +323,8 @@ impl UpstreamForwarder<ProxyBody> for HyperForwarder {
     )]
     async fn forward(
         &self,
-        request: UpstreamRequest<ProxyBody>,
-    ) -> Result<UpstreamResponse<ProxyBody>, GatewayError> {
+        request: UpstreamRequest<ForwardBody>,
+    ) -> Result<UpstreamResponse<ForwardBody>, GatewayError> {
         let call_guard = ClientCallGuard {
             forwarder: self,
             started: Instant::now(),
@@ -255,14 +344,31 @@ impl UpstreamForwarder<ProxyBody> for HyperForwarder {
         };
         let method = to_http_method(request.method);
 
-        let mut headers = http::HeaderMap::new();
-        copy_sanitized_request_headers(&request, &mut headers);
+        let is_authorized_upgrade = request.body.on_upgrade.is_some()
+            && is_authorized_upgrade_request(&request.headers, &request.allowed_upgrades);
 
-        let mut outbound = match Request::builder()
-            .method(method)
-            .uri(uri)
-            .body(request.body)
-        {
+        let upgrade_permit = if is_authorized_upgrade {
+            match self.upgrade_semaphore.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    call_guard.finish(Outcome::Failed(Some("upgrade_shed")));
+                    return Err(GatewayError::ServiceUnavailable);
+                }
+            }
+        } else {
+            None
+        };
+
+        let header_policy = if is_authorized_upgrade {
+            HopByHopPolicy::PreserveUpgrade
+        } else {
+            HopByHopPolicy::StripAll
+        };
+        let mut headers = http::HeaderMap::new();
+        copy_sanitized_request_headers(&request, &mut headers, header_policy);
+
+        let ForwardBody { body, on_upgrade } = request.body;
+        let mut outbound = match Request::builder().method(method).uri(uri).body(body) {
             Ok(req) => req,
             Err(err) => {
                 call_guard.finish(Outcome::Failed(Some("invalid_request")));
@@ -273,47 +379,373 @@ impl UpstreamForwarder<ProxyBody> for HyperForwarder {
         };
         *outbound.headers_mut() = headers;
 
-        let response = match tokio::time::timeout(
-            self.upstream_timeout,
-            self.client.request(outbound),
-        )
-        .await
-        {
-            Ok(Ok(resp)) => {
-                call_guard.finish(Outcome::Succeeded);
-                resp
-            }
-            Ok(Err(err)) => {
-                let code = if err.is_connect() {
-                    "connect"
-                } else {
-                    "upstream_io"
-                };
-                call_guard.finish(Outcome::Failed(Some(code)));
-                return Err(GatewayError::BadGateway(format!("upstream error: {err}")));
-            }
-            Err(_) => {
-                call_guard.finish(Outcome::Failed(Some("timeout")));
-                return Err(GatewayError::GatewayTimeout);
-            }
+        let client = if is_authorized_upgrade {
+            &self.http1_client
+        } else {
+            &self.client
         };
 
-        let status = response.status().as_u16();
-        let headers = sanitize_response_headers(response.headers());
-        let body = response
+        let mut response =
+            match tokio::time::timeout(self.upstream_timeout, client.request(outbound)).await {
+                Ok(Ok(resp)) => {
+                    call_guard.finish(Outcome::Succeeded);
+                    resp
+                }
+                Ok(Err(err)) => {
+                    let code = if err.is_connect() {
+                        "connect"
+                    } else {
+                        "upstream_io"
+                    };
+                    call_guard.finish(Outcome::Failed(Some(code)));
+                    return Err(GatewayError::BadGateway(format!("upstream error: {err}")));
+                }
+                Err(_) => {
+                    call_guard.finish(Outcome::Failed(Some("timeout")));
+                    return Err(GatewayError::GatewayTimeout);
+                }
+            };
+
+        let status = response.status();
+        let is_101_upgrade = is_authorized_upgrade && status == StatusCode::SWITCHING_PROTOCOLS;
+        if is_101_upgrade
+            && !is_authorized_upgrade_response(response.headers(), &request.allowed_upgrades)
+        {
+            return Err(GatewayError::BadGateway(
+                "upstream 101 response negotiated disallowed upgrade protocol".into(),
+            ));
+        }
+
+        let resp_policy = if is_101_upgrade {
+            HopByHopPolicy::PreserveUpgrade
+        } else {
+            HopByHopPolicy::StripAll
+        };
+        let resp_headers = sanitize_response_headers(response.headers(), resp_policy);
+
+        if is_101_upgrade && let (Some(client_upgrade), Some(permit)) = (on_upgrade, upgrade_permit)
+        {
+            let upstream_upgrade = hyper::upgrade::on(&mut response);
+            self.spawn_upgrade_tunnel(
+                request.service_name,
+                request.rule_name,
+                client_upgrade,
+                upstream_upgrade,
+                permit,
+            );
+            let empty = Empty::<Bytes>::new()
+                .map_err(|never| match never {})
+                .boxed_unsync();
+            return Ok(UpstreamResponse {
+                status: status.as_u16(),
+                headers: resp_headers,
+                body: ForwardBody::new(empty),
+            });
+        }
+
+        let resp_body = response
             .into_body()
             .map_err(|err| Box::new(err) as BodyError)
             .boxed_unsync();
 
         Ok(UpstreamResponse {
-            status,
-            headers,
-            body,
+            status: status.as_u16(),
+            headers: resp_headers,
+            body: ForwardBody::new(resp_body),
         })
     }
 }
 
-fn build_upstream_uri(request: &UpstreamRequest<ProxyBody>) -> Result<Uri, GatewayError> {
+#[async_trait]
+impl UpstreamForwarder<ProxyBody> for HyperForwarder {
+    async fn forward(
+        &self,
+        request: UpstreamRequest<ProxyBody>,
+    ) -> Result<UpstreamResponse<ProxyBody>, GatewayError> {
+        let forwarded = UpstreamRequest {
+            rule_name: request.rule_name,
+            service_name: request.service_name,
+            method: request.method,
+            upstream_base_url: request.upstream_base_url,
+            upstream_path: request.upstream_path,
+            raw_query: request.raw_query,
+            headers: request.headers,
+            client_ip: request.client_ip,
+            original_host: request.original_host,
+            original_proto: request.original_proto,
+            allowed_upgrades: request.allowed_upgrades,
+            body: ForwardBody::new(request.body),
+        };
+        let resp = <Self as UpstreamForwarder<ForwardBody>>::forward(self, forwarded).await?;
+        Ok(UpstreamResponse {
+            status: resp.status,
+            headers: resp.headers,
+            body: resp.body.body,
+        })
+    }
+}
+
+impl HyperForwarder {
+    fn spawn_upgrade_tunnel(
+        &self,
+        service: String,
+        rule: String,
+        client_upgrade: hyper::upgrade::OnUpgrade,
+        upstream_upgrade: hyper::upgrade::OnUpgrade,
+        permit: OwnedSemaphorePermit,
+    ) {
+        let handshake_timeout = self.upstream_timeout;
+        let idle_timeout = self.upgrade_idle_timeout;
+        let shutdown = self.shutdown.clone();
+        let upgrades_active = self.upgrades_active.clone();
+        let upgrade_duration = self.upgrade_duration.clone();
+
+        tokio::spawn(async move {
+            let _permit = permit;
+            let mut handshake_shutdown = shutdown.clone();
+            let joined = tokio::select! {
+                res = tokio::time::timeout(handshake_timeout, async {
+                    tokio::try_join!(client_upgrade, upstream_upgrade)
+                }) => res,
+                () = wait_for_shutdown(&mut handshake_shutdown) => {
+                    tracing::debug!(%service, %rule, "upgrade handshake aborted by shutdown");
+                    return;
+                }
+            };
+
+            let (client_io, upstream_io) = match joined {
+                Ok(Ok(streams)) => streams,
+                Ok(Err(err)) => {
+                    tracing::warn!(%service, %rule, error = %err, "upgrade handshake failed");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!(%service, %rule, "upgrade handshake timed out");
+                    return;
+                }
+            };
+
+            let started = Instant::now();
+            let attrs = [
+                KeyValue::new("service", service.clone()),
+                KeyValue::new("rule", rule.clone()),
+            ];
+            upgrades_active.add(1, &attrs);
+            struct ActiveGuard {
+                upgrades_active: UpDownCounter<i64>,
+                upgrade_duration: Histogram<f64>,
+                started: Instant,
+                attrs: [KeyValue; 2],
+            }
+            impl Drop for ActiveGuard {
+                fn drop(&mut self) {
+                    self.upgrades_active.add(-1, &self.attrs);
+                    self.upgrade_duration
+                        .record(self.started.elapsed().as_secs_f64(), &self.attrs);
+                }
+            }
+            let _guard = ActiveGuard {
+                upgrades_active,
+                upgrade_duration,
+                started,
+                attrs,
+            };
+
+            if let Err(err) = copy_bidirectional_idle(
+                TokioIo::new(client_io),
+                TokioIo::new(upstream_io),
+                idle_timeout,
+                shutdown,
+            )
+            .await
+            {
+                tracing::debug!(%service, %rule, error = %err, "upgrade tunnel closed");
+            }
+        });
+    }
+}
+
+async fn write_with_idle_and_shutdown<W>(
+    writer: &mut W,
+    buf: &[u8],
+    deadline: &mut std::pin::Pin<&mut tokio::time::Sleep>,
+    idle_timeout: Duration,
+    shutdown: &mut Option<watch::Receiver<bool>>,
+) -> std::io::Result<bool>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    deadline
+        .as_mut()
+        .reset(tokio::time::Instant::now() + idle_timeout);
+    tokio::select! {
+        res = writer.write_all(buf) => {
+            res?;
+            Ok(true)
+        }
+        () = deadline.as_mut() => Ok(false),
+        () = wait_for_shutdown(shutdown) => Ok(false),
+    }
+}
+
+async fn wait_for_shutdown(shutdown: &mut Option<watch::Receiver<bool>>) {
+    match shutdown.as_mut() {
+        Some(rx) => {
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn copy_bidirectional_idle<A, B>(
+    client: A,
+    upstream: B,
+    idle_timeout: Duration,
+    mut shutdown: Option<watch::Receiver<bool>>,
+) -> std::io::Result<()>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut c_read, mut c_write) = tokio::io::split(client);
+    let (mut u_read, mut u_write) = tokio::io::split(upstream);
+    let mut c_buf = [0_u8; 8192];
+    let mut u_buf = [0_u8; 8192];
+    let mut c_eof = false;
+    let mut u_eof = false;
+    let deadline = tokio::time::sleep(idle_timeout);
+    tokio::pin!(deadline);
+
+    while !(c_eof && u_eof) {
+        if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+            break;
+        }
+        tokio::select! {
+            res = c_read.read(&mut c_buf), if !c_eof => {
+                let n = res?;
+                if n == 0 {
+                    c_eof = true;
+                    let _ = u_write.shutdown().await;
+                } else if !write_with_idle_and_shutdown(
+                    &mut u_write,
+                    &c_buf[..n],
+                    &mut deadline,
+                    idle_timeout,
+                    &mut shutdown,
+                ).await? {
+                    break;
+                }
+            }
+            res = u_read.read(&mut u_buf), if !u_eof => {
+                let n = res?;
+                if n == 0 {
+                    u_eof = true;
+                    let _ = c_write.shutdown().await;
+                } else if !write_with_idle_and_shutdown(
+                    &mut c_write,
+                    &u_buf[..n],
+                    &mut deadline,
+                    idle_timeout,
+                    &mut shutdown,
+                ).await? {
+                    break;
+                }
+            }
+            () = &mut deadline => {
+                break;
+            }
+            () = wait_for_shutdown(&mut shutdown) => {
+                break;
+            }
+        }
+    }
+    let _ = c_write.shutdown().await;
+    let _ = u_write.shutdown().await;
+    Ok(())
+}
+
+fn is_authorized_upgrade_request(
+    headers: &[(String, String)],
+    allowed_upgrades: &[UpgradeProtocol],
+) -> bool {
+    if allowed_upgrades.is_empty() {
+        return false;
+    }
+    let has_connection_upgrade = headers
+        .iter()
+        .any(|(name, val)| name.eq_ignore_ascii_case("connection") && has_upgrade_token(val));
+    if !has_connection_upgrade {
+        return false;
+    }
+    let mut saw_upgrade = false;
+    for (name, val) in headers {
+        if name.eq_ignore_ascii_case("upgrade") {
+            for tok in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                saw_upgrade = true;
+                if UpgradeProtocol::parse(tok).is_ok_and(|proto| allowed_upgrades.contains(&proto))
+                {
+                    continue;
+                }
+                return false;
+            }
+        }
+    }
+    saw_upgrade
+}
+
+fn is_authorized_upgrade_response(
+    headers: &http::HeaderMap,
+    allowed_upgrades: &[UpgradeProtocol],
+) -> bool {
+    let mut saw_upgrade = false;
+    for val in headers.get_all(http::header::UPGRADE) {
+        let Ok(s) = val.to_str() else {
+            return false;
+        };
+        for tok in s.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            saw_upgrade = true;
+            if !UpgradeProtocol::parse(tok).is_ok_and(|proto| allowed_upgrades.contains(&proto)) {
+                return false;
+            }
+        }
+    }
+    saw_upgrade
+}
+
+fn build_http_client(
+    connect_timeout: Duration,
+    pool_max_idle_per_host: usize,
+    enable_http2: bool,
+) -> Result<Client<hyper_rustls::HttpsConnector<HttpConnector>, ProxyBody>, AdapterError> {
+    let mut http = HttpConnector::new();
+    http.enforce_http(false);
+    http.set_connect_timeout(Some(connect_timeout));
+    http.set_nodelay(true);
+
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let builder = HttpsConnectorBuilder::new()
+        .with_provider_and_native_roots(provider)
+        .map_err(|err| AdapterError::Config(format!("failed to load native TLS roots: {err}")))?
+        .https_or_http()
+        .enable_http1();
+    let https = if enable_http2 {
+        builder.enable_http2().wrap_connector(http)
+    } else {
+        builder.wrap_connector(http)
+    };
+
+    Ok(Client::builder(TokioExecutor::new())
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(pool_max_idle_per_host)
+        .build(https))
+}
+
+fn build_upstream_uri<B>(request: &UpstreamRequest<B>) -> Result<Uri, GatewayError> {
     let base = request.upstream_base_url.as_str();
     let authority_end = base
         .find("://")
@@ -358,14 +790,35 @@ fn connection_header_tokens(headers: &[(String, String)]) -> Option<Vec<&str>> {
     tokens
 }
 
-fn is_hop_by_hop(name: &str, extra_tokens: Option<&[&str]>) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HopByHopPolicy {
+    StripAll,
+    PreserveUpgrade,
+}
+
+fn is_hop_by_hop(name: &str, extra_tokens: Option<&[&str]>, policy: HopByHopPolicy) -> bool {
+    let preserve_upgrade = policy == HopByHopPolicy::PreserveUpgrade;
+    if preserve_upgrade
+        && (name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("upgrade"))
+    {
+        return false;
+    }
     HOP_BY_HOP_HEADERS
         .iter()
         .any(|h| h.eq_ignore_ascii_case(name))
-        || extra_tokens.is_some_and(|tokens| tokens.iter().any(|t| t.eq_ignore_ascii_case(name)))
+        || extra_tokens.is_some_and(|tokens| {
+            tokens.iter().any(|t| {
+                !(preserve_upgrade && t.eq_ignore_ascii_case("upgrade"))
+                    && t.eq_ignore_ascii_case(name)
+            })
+        })
 }
 
-fn copy_sanitized_request_headers(request: &UpstreamRequest<ProxyBody>, out: &mut http::HeaderMap) {
+fn copy_sanitized_request_headers<B>(
+    request: &UpstreamRequest<B>,
+    out: &mut http::HeaderMap,
+    policy: HopByHopPolicy,
+) {
     let extra_hop = connection_header_tokens(&request.headers);
     let mut existing_xff: Option<String> = None;
     out.reserve(request.headers.len());
@@ -374,7 +827,7 @@ fn copy_sanitized_request_headers(request: &UpstreamRequest<ProxyBody>, out: &mu
         if name.eq_ignore_ascii_case("host")
             || name.eq_ignore_ascii_case("x-forwarded-host")
             || name.eq_ignore_ascii_case("x-forwarded-proto")
-            || is_hop_by_hop(name, extra_hop.as_deref())
+            || is_hop_by_hop(name, extra_hop.as_deref(), policy)
         {
             continue;
         }
@@ -428,7 +881,10 @@ fn copy_sanitized_request_headers(request: &UpstreamRequest<ProxyBody>, out: &mu
     }
 }
 
-fn sanitize_response_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
+fn sanitize_response_headers(
+    headers: &http::HeaderMap,
+    policy: HopByHopPolicy,
+) -> Vec<(String, String)> {
     let mut extra_hop: Option<Vec<&str>> = None;
     for val in headers.get_all(http::header::CONNECTION) {
         if let Ok(s) = val.to_str() {
@@ -443,7 +899,7 @@ fn sanitize_response_headers(headers: &http::HeaderMap) -> Vec<(String, String)>
 
     let mut sanitized = Vec::with_capacity(headers.len());
     for (k, v) in headers {
-        if is_hop_by_hop(k.as_str(), extra_hop.as_deref()) {
+        if is_hop_by_hop(k.as_str(), extra_hop.as_deref(), policy) {
             continue;
         }
         if let Ok(s) = v.to_str() {
@@ -880,7 +1336,7 @@ mod tests {
         map.insert("x-hop", HeaderValue::from_static("secret"));
         map.insert("x-keep", HeaderValue::from_static("ok"));
 
-        let sanitized = sanitize_response_headers(&map);
+        let sanitized = sanitize_response_headers(&map, HopByHopPolicy::StripAll);
         assert_eq!(
             sanitized,
             vec![
@@ -888,5 +1344,147 @@ mod tests {
                 ("x-keep".to_owned(), "ok".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn rejects_mixed_or_unauthorized_upgrade_headers() {
+        let allowed = [UpgradeProtocol::WebSocket];
+        assert!(is_authorized_upgrade_request(
+            &[
+                ("Connection".into(), "keep-alive, Upgrade".into()),
+                ("Upgrade".into(), "WebSocket".into()),
+            ],
+            &allowed
+        ));
+        assert!(!is_authorized_upgrade_request(
+            &[
+                ("Connection".into(), "Upgrade".into()),
+                ("Upgrade".into(), "websocket".into()),
+                ("Upgrade".into(), "h2c".into()),
+            ],
+            &allowed
+        ));
+        assert!(!is_authorized_upgrade_request(
+            &[
+                ("Connection".into(), "Upgrade".into()),
+                ("Upgrade".into(), "websocket, h2c".into()),
+            ],
+            &allowed
+        ));
+
+        let mut resp_ok = http::HeaderMap::new();
+        resp_ok.insert("connection", HeaderValue::from_static("Upgrade"));
+        resp_ok.insert("upgrade", HeaderValue::from_static("websocket"));
+        assert!(is_authorized_upgrade_response(&resp_ok, &allowed));
+        assert_eq!(
+            sanitize_response_headers(&resp_ok, HopByHopPolicy::PreserveUpgrade).len(),
+            2
+        );
+
+        let mut resp_bad = http::HeaderMap::new();
+        resp_bad.insert("upgrade", HeaderValue::from_static("h2c"));
+        assert!(!is_authorized_upgrade_response(&resp_bad, &allowed));
+    }
+
+    #[tokio::test]
+    async fn records_upgrade_shed_metric_when_semaphore_exhausted() {
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::error::OTelSdkResult;
+        use opentelemetry_sdk::metrics::MetricResult;
+        use opentelemetry_sdk::metrics::data::{Histogram, ResourceMetrics};
+        use opentelemetry_sdk::metrics::reader::MetricReader;
+        use opentelemetry_sdk::metrics::{ManualReader, SdkMeterProvider};
+
+        #[derive(Clone, Debug)]
+        struct SharedReader(Arc<ManualReader>);
+
+        impl MetricReader for SharedReader {
+            fn register_pipeline(
+                &self,
+                pipeline: std::sync::Weak<opentelemetry_sdk::metrics::Pipeline>,
+            ) {
+                self.0.register_pipeline(pipeline);
+            }
+            fn collect(&self, rm: &mut ResourceMetrics) -> MetricResult<()> {
+                self.0.collect(rm)
+            }
+            fn force_flush(&self) -> OTelSdkResult {
+                self.0.force_flush()
+            }
+            fn shutdown(&self) -> OTelSdkResult {
+                self.0.shutdown()
+            }
+            fn temporality(
+                &self,
+                kind: opentelemetry_sdk::metrics::InstrumentKind,
+            ) -> opentelemetry_sdk::metrics::Temporality {
+                self.0.temporality(kind)
+            }
+        }
+
+        let reader = SharedReader(Arc::new(ManualReader::builder().build()));
+        let meter_provider = SdkMeterProvider::builder()
+            .with_reader(reader.clone())
+            .build();
+        let meter = meter_provider.meter("portal-test");
+        let (_tx, rx) = watch::channel(false);
+        let forwarder =
+            HyperForwarder::with_meter(&meter, Duration::from_secs(1), Duration::from_secs(2))
+                .unwrap()
+                .with_upgrade_config(Duration::from_secs(1), 0, rx);
+
+        let mut req = http::Request::new(empty_body());
+        req.headers_mut()
+            .insert("connection", HeaderValue::from_static("Upgrade"));
+        req.headers_mut()
+            .insert("upgrade", HeaderValue::from_static("websocket"));
+        let on_upgrade = extract_upgrade(&mut req);
+        assert!(on_upgrade.is_some());
+
+        let err = forwarder
+            .forward(UpstreamRequest {
+                rule_name: "ws-rule".into(),
+                service_name: "ws-svc".into(),
+                method: HttpMethod::Get,
+                upstream_base_url: UpstreamBaseUrl::parse("http://127.0.0.1:9").unwrap(),
+                upstream_path: "/ws".into(),
+                raw_query: None,
+                headers: vec![
+                    ("connection".into(), "Upgrade".into()),
+                    ("upgrade".into(), "websocket".into()),
+                ],
+                client_ip: None,
+                original_host: None,
+                original_proto: None,
+                allowed_upgrades: vec![UpgradeProtocol::WebSocket],
+                body: ForwardBody::with_upgrade(req.into_body(), on_upgrade),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err, GatewayError::ServiceUnavailable);
+
+        let mut rm = ResourceMetrics {
+            resource: opentelemetry_sdk::Resource::builder_empty().build(),
+            scope_metrics: Vec::new(),
+        };
+        reader.collect(&mut rm).unwrap();
+        let has_shed = rm.scope_metrics.iter().any(|sm| {
+            sm.metrics.iter().any(|m| {
+                m.name == "http.client.request.duration"
+                    && m.data
+                        .as_any()
+                        .downcast_ref::<Histogram<f64>>()
+                        .is_some_and(|h| {
+                            h.data_points.iter().any(|dp| {
+                                dp.attributes.iter().any(|kv| {
+                                    kv.key.as_str() == "error.type"
+                                        && kv.value.as_str() == "upgrade_shed"
+                                })
+                            })
+                        })
+            })
+        });
+        assert!(has_shed, "expected error.type=upgrade_shed metric");
+        drop(meter_provider);
     }
 }

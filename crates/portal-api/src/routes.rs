@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{BoxError, Json, Router};
 use http_body_util::BodyExt;
-use portal_adapters::http_forwarder::{BodyError, ProxyBody};
+use portal_adapters::http_forwarder::{BodyError, ForwardBody};
 use portal_core::gateway::GatewayService;
 use portal_core::gateway::model::{GatewayError, HttpMethod, IncomingRequest};
 use portal_core::gateway::ports::GatewayDeps;
@@ -34,7 +34,7 @@ struct ErrorBody {
 }
 
 /// Builds the full HTTP router: traced proxy fallback + `/openapi.yml` merged with unspanned probes.
-pub fn router<D: GatewayDeps<ProxyBody> + 'static>(
+pub fn router<D: GatewayDeps<ForwardBody> + 'static>(
     gateway: Arc<GatewayService<D>>,
     readiness: Readiness,
     max_concurrent_requests: usize,
@@ -50,7 +50,7 @@ pub fn router<D: GatewayDeps<ProxyBody> + 'static>(
 }
 
 /// Builds the full HTTP router using a caller-provided [`HttpTelemetryLayer`].
-pub fn router_with_telemetry<D: GatewayDeps<ProxyBody> + 'static>(
+pub fn router_with_telemetry<D: GatewayDeps<ForwardBody> + 'static>(
     gateway: Arc<GatewayService<D>>,
     readiness: Readiness,
     max_concurrent_requests: usize,
@@ -97,9 +97,9 @@ async fn openapi_spec() -> Response {
     resp
 }
 
-async fn proxy_request<D: GatewayDeps<ProxyBody> + 'static>(
+async fn proxy_request<D: GatewayDeps<ForwardBody> + 'static>(
     State(gateway): State<Arc<GatewayService<D>>>,
-    req: Request,
+    mut req: Request,
 ) -> Response {
     let Some(method) = parse_http_method(req.method()) else {
         return error_response(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", None);
@@ -114,6 +114,8 @@ async fn proxy_request<D: GatewayDeps<ProxyBody> + 'static>(
                 .get::<ConnectInfo<portal_runtime::http::PeerAddr>>()
                 .map(|ConnectInfo(portal_runtime::http::PeerAddr(addr))| addr.ip().to_string())
         });
+
+    let on_upgrade = portal_adapters::http_forwarder::extract_upgrade(&mut req);
 
     let (parts, body) = req.into_parts();
     let path = parts.uri.path().to_owned();
@@ -144,9 +146,11 @@ async fn proxy_request<D: GatewayDeps<ProxyBody> + 'static>(
         client_ip: peer_ip,
         original_host,
         original_proto: Some("http".to_owned()),
-        body: body
-            .map_err(|err| Box::new(err) as BodyError)
-            .boxed_unsync(),
+        body: ForwardBody::with_upgrade(
+            body.map_err(|err| Box::new(err) as BodyError)
+                .boxed_unsync(),
+            on_upgrade,
+        ),
     };
 
     let outcome = gateway.forward_request_with_rule(incoming).await;
@@ -175,10 +179,10 @@ fn parse_http_method(method: &Method) -> Option<HttpMethod> {
 }
 
 fn build_client_response(
-    upstream: portal_core::gateway::model::UpstreamResponse<ProxyBody>,
+    upstream: portal_core::gateway::model::UpstreamResponse<ForwardBody>,
 ) -> Response {
     let status = StatusCode::from_u16(upstream.status).unwrap_or(StatusCode::BAD_GATEWAY);
-    let mut response = Response::new(Body::new(upstream.body));
+    let mut response = Response::new(Body::new(upstream.body.body));
     *response.status_mut() = status;
     let out_headers = response.headers_mut();
     out_headers.reserve(upstream.headers.len());
@@ -220,6 +224,13 @@ fn map_gateway_error(err: GatewayError) -> Response {
                 .insert(ErrorCause("upstream_timeout".to_owned()));
             resp
         }
+        GatewayError::ServiceUnavailable => {
+            let mut resp =
+                error_response(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable", None);
+            resp.extensions_mut()
+                .insert(ErrorCause("concurrency_limit".to_owned()));
+            resp
+        }
     }
 }
 
@@ -258,21 +269,21 @@ mod tests {
     }
 
     #[async_trait]
-    impl UpstreamForwarder<ProxyBody> for FakeForwarder {
+    impl UpstreamForwarder<ForwardBody> for FakeForwarder {
         async fn forward(
             &self,
-            request: UpstreamRequest<ProxyBody>,
-        ) -> Result<UpstreamResponse<ProxyBody>, GatewayError> {
+            request: UpstreamRequest<ForwardBody>,
+        ) -> Result<UpstreamResponse<ForwardBody>, GatewayError> {
             let mode = self.mode.lock().unwrap().clone();
             mode?;
-            let body_bytes = request.body.collect().await.unwrap().to_bytes();
+            let body_bytes = request.body.body.collect().await.unwrap().to_bytes();
             let full = Full::new(body_bytes)
                 .map_err(|never| match never {})
                 .boxed_unsync();
             Ok(UpstreamResponse {
                 status: 200,
                 headers: vec![("x-matched-rule".into(), request.rule_name)],
-                body: full,
+                body: ForwardBody::new(full),
             })
         }
     }
@@ -281,7 +292,7 @@ mod tests {
         forwarder: FakeForwarder,
     }
 
-    impl GatewayDeps<ProxyBody> for TestDeps {
+    impl GatewayDeps<ForwardBody> for TestDeps {
         type Forwarder = FakeForwarder;
         fn forwarder(&self) -> &Self::Forwarder {
             &self.forwarder
@@ -409,7 +420,7 @@ mod tests {
         let resp = build_client_response(UpstreamResponse {
             status: 202,
             headers: vec![("x-custom".into(), "val".into())],
-            body,
+            body: body.into(),
         });
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
         assert_eq!(resp.headers().get("x-custom").unwrap(), "val");
