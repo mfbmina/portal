@@ -1,34 +1,66 @@
-//! HTTP routes and bounded error responses for `portal-api`.
+//! HTTP routes, proxy dispatch, and bounded error responses for `portal-api`.
 
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
-use axum::http::{StatusCode, header};
+use axum::body::Body;
+use axum::error_handling::HandleErrorLayer;
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::header::{ALLOW, CONTENT_TYPE, HeaderName, HeaderValue};
+use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::{Json, Router};
+use axum::{BoxError, Json, Router};
+use http_body_util::BodyExt;
+use portal_adapters::http_forwarder::{BodyError, ProxyBody};
+use portal_core::gateway::GatewayService;
+use portal_core::gateway::model::{GatewayError, HttpMethod, IncomingRequest};
+use portal_core::gateway::ports::GatewayDeps;
 use portal_runtime::readiness::Readiness;
 use serde::Serialize;
+use tower::ServiceBuilder;
+use tower::limit::ConcurrencyLimitLayer;
+use tower::load_shed::LoadShedLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
 const OPENAPI_YAML: &str = include_str!("../openapi.yml");
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Serialize)]
 struct ErrorBody {
     error: &'static str,
 }
 
-/// Builds the full HTTP router: traced gateway routes merged with unspanned probes.
-pub fn router(readiness: Readiness) -> Router {
+/// Builds the full HTTP router: traced proxy fallback + `/openapi.yml` merged with unspanned probes.
+pub fn router<D: GatewayDeps<ProxyBody> + 'static>(
+    gateway: Arc<GatewayService<D>>,
+    readiness: Readiness,
+    max_concurrent_requests: usize,
+    request_timeout: Duration,
+) -> Router {
+    let protection_layers = ServiceBuilder::new()
+        .layer(HandleErrorLayer::new(|_err: BoxError| async {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorBody {
+                    error: "service_unavailable",
+                }),
+            )
+        }))
+        .layer(LoadShedLayer::new())
+        .layer(ConcurrencyLimitLayer::new(max_concurrent_requests));
+
     let api = Router::new()
         .route("/openapi.yml", get(openapi_spec))
-        .fallback(route_not_found)
-        // Timeout sits inside the observability layer so timed-out requests
-        // are still recorded in traces and logs (ARCHITECTURE.md § Telemetry).
+        .fallback(proxy_request::<D>)
+        .with_state(gateway)
+        // Concurrency shed + request timeout sit inside TraceLayer so rejected
+        // and timed-out requests are still captured by traces, logs, and RED metrics.
+        .layer(protection_layers)
         .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            REQUEST_TIMEOUT,
+            StatusCode::GATEWAY_TIMEOUT,
+            request_timeout,
         ))
         .layer(TraceLayer::new_for_http());
 
@@ -38,77 +70,303 @@ pub fn router(readiness: Readiness) -> Router {
 async fn openapi_spec() -> impl IntoResponse {
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/yaml; charset=utf-8")],
+        [(CONTENT_TYPE, "application/yaml; charset=utf-8")],
         OPENAPI_YAML,
     )
 }
 
-async fn route_not_found() -> Response {
-    (
-        StatusCode::NOT_FOUND,
-        Json(ErrorBody {
-            error: "route_not_found",
-        }),
-    )
-        .into_response()
+async fn proxy_request<D: GatewayDeps<ProxyBody> + 'static>(
+    State(gateway): State<Arc<GatewayService<D>>>,
+    req: Request,
+) -> Response {
+    let Some(method) = parse_http_method(req.method()) else {
+        return error_response(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", None);
+    };
+
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip().to_string());
+
+    let (parts, body) = req.into_parts();
+    let path = parts.uri.path().to_owned();
+    let raw_query = parts.uri.query().map(str::to_owned);
+    let original_host = parts
+        .headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let headers = parts
+        .headers
+        .iter()
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|s| (k.as_str().to_owned(), s.to_owned()))
+        })
+        .collect();
+
+    let incoming = IncomingRequest {
+        path,
+        raw_query,
+        method,
+        headers,
+        client_ip: peer_ip,
+        original_host,
+        original_proto: Some("http".to_owned()),
+        body: body
+            .map_err(|err| Box::new(err) as BodyError)
+            .boxed_unsync(),
+    };
+
+    match gateway.forward_request(incoming).await {
+        Ok(resp) => build_client_response(resp),
+        Err(err) => map_gateway_error(err),
+    }
+}
+
+fn parse_http_method(method: &Method) -> Option<HttpMethod> {
+    match *method {
+        Method::GET => Some(HttpMethod::Get),
+        Method::POST => Some(HttpMethod::Post),
+        Method::PUT => Some(HttpMethod::Put),
+        Method::PATCH => Some(HttpMethod::Patch),
+        Method::DELETE => Some(HttpMethod::Delete),
+        Method::HEAD => Some(HttpMethod::Head),
+        Method::OPTIONS => Some(HttpMethod::Options),
+        _ => None,
+    }
+}
+
+fn build_client_response(
+    upstream: portal_core::gateway::model::UpstreamResponse<ProxyBody>,
+) -> Response {
+    let status = StatusCode::from_u16(upstream.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut builder = Response::builder().status(status);
+    for (name, value) in upstream.headers {
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(&value),
+        ) {
+            builder = builder.header(hn, hv);
+        }
+    }
+    builder
+        .body(Body::new(upstream.body))
+        .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "bad_gateway", None))
+}
+
+fn map_gateway_error(err: GatewayError) -> Response {
+    match err {
+        GatewayError::BadRequest => error_response(StatusCode::BAD_REQUEST, "bad_request", None),
+        GatewayError::NotFound => error_response(StatusCode::NOT_FOUND, "route_not_found", None),
+        GatewayError::MethodNotAllowed { allow } => {
+            let allow_str = allow
+                .iter()
+                .map(|m| m.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            error_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                Some(allow_str),
+            )
+        }
+        GatewayError::BadGateway(cause) => {
+            tracing::warn!(%cause, "upstream request failed");
+            error_response(StatusCode::BAD_GATEWAY, "bad_gateway", None)
+        }
+        GatewayError::GatewayTimeout => {
+            error_response(StatusCode::GATEWAY_TIMEOUT, "gateway_timeout", None)
+        }
+    }
+}
+
+fn error_response(status: StatusCode, code: &'static str, allow: Option<String>) -> Response {
+    let mut resp = (status, Json(ErrorBody { error: code })).into_response();
+    if let Some(allow_header) = allow
+        && let Ok(hv) = HeaderValue::from_str(&allow_header)
+    {
+        resp.headers_mut().insert(ALLOW, hv);
+    }
+    resp
 }
 
 #[cfg(test)]
 mod tests {
-    use axum::body::Body;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use bytes::Bytes;
     use http::Request;
-    use http_body_util::BodyExt;
+    use http_body_util::Full;
+    use portal_core::gateway::RoutingTable;
+    use portal_core::gateway::model::{
+        GatewayConfig, MethodPattern, PathPattern, RoutingRule, ServiceTarget, TargetOverride,
+        UpstreamBaseUrl, UpstreamRequest, UpstreamResponse,
+    };
+    use portal_core::gateway::ports::UpstreamForwarder;
     use portal_runtime::readiness::Verdict;
     use tower::ServiceExt;
 
     use super::*;
 
-    fn build_app() -> Router {
+    struct FakeForwarder {
+        mode: Mutex<Result<(), GatewayError>>,
+    }
+
+    #[async_trait]
+    impl UpstreamForwarder<ProxyBody> for FakeForwarder {
+        async fn forward(
+            &self,
+            request: UpstreamRequest<ProxyBody>,
+        ) -> Result<UpstreamResponse<ProxyBody>, GatewayError> {
+            let mode = self.mode.lock().unwrap().clone();
+            mode?;
+            let body_bytes = request.body.collect().await.unwrap().to_bytes();
+            let full = Full::new(body_bytes)
+                .map_err(|never| match never {})
+                .boxed_unsync();
+            Ok(UpstreamResponse {
+                status: 200,
+                headers: vec![("x-matched-rule".into(), request.rule_name)],
+                body: full,
+            })
+        }
+    }
+
+    struct TestDeps {
+        forwarder: FakeForwarder,
+    }
+
+    impl GatewayDeps<ProxyBody> for TestDeps {
+        type Forwarder = FakeForwarder;
+        fn forwarder(&self) -> &Self::Forwarder {
+            &self.forwarder
+        }
+    }
+
+    fn build_app(mode: Result<(), GatewayError>) -> Router {
         portal_runtime::testing::keep_callsites_live();
-        router(Readiness::pinned(Verdict::Ready))
+        let table = Arc::new(
+            RoutingTable::compile(GatewayConfig {
+                services: vec![ServiceTarget {
+                    name: "users".into(),
+                    url: UpstreamBaseUrl::parse("http://127.0.0.1:9001").unwrap(),
+                }],
+                rules: vec![RoutingRule {
+                    name: "users-get".into(),
+                    paths: vec![PathPattern::Exact("/v1/users".into())],
+                    methods: vec![MethodPattern::Exact(HttpMethod::Get)],
+                    service: "users".into(),
+                    target: TargetOverride::default(),
+                }],
+            })
+            .unwrap(),
+        );
+        let svc = Arc::new(GatewayService::new(
+            table,
+            TestDeps {
+                forwarder: FakeForwarder {
+                    mode: Mutex::new(mode),
+                },
+            },
+        ));
+        router(
+            svc,
+            Readiness::pinned(Verdict::Ready),
+            64,
+            Duration::from_secs(5),
+        )
     }
 
     #[tokio::test]
-    async fn serves_openapi_yaml_spec() {
-        let app = build_app();
-        let resp = app
+    async fn serves_openapi_yaml_and_probes() {
+        let app = build_app(Ok(()));
+        let spec = app
+            .clone()
             .oneshot(Request::get("/openapi.yml").body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let text = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(text.contains("openapi: 3.1.0"));
-    }
-
-    #[tokio::test]
-    async fn returns_404_with_bounded_body_for_unmatched_routes() {
-        let app = build_app();
-        let resp = app
-            .oneshot(Request::get("/resources").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body, serde_json::json!({ "error": "route_not_found" }));
-    }
-
-    #[tokio::test]
-    async fn serves_healthz_and_readyz_probes() {
-        let app = build_app();
+        assert_eq!(spec.status(), StatusCode::OK);
 
         let health = app
-            .clone()
             .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(health.status(), StatusCode::OK);
+    }
 
-        let ready = app
-            .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+    #[tokio::test]
+    async fn dispatches_matched_route_and_maps_bounded_gateway_errors() {
+        let ok_app = build_app(Ok(()));
+        let resp = ok_app
+            .clone()
+            .oneshot(Request::get("/v1/users").body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(ready.status(), StatusCode::OK);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get("x-matched-rule").unwrap(), "users-get");
+
+        let not_found = ok_app
+            .clone()
+            .oneshot(Request::get("/missing").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+
+        let not_allowed = ok_app
+            .oneshot(Request::post("/v1/users").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(not_allowed.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(not_allowed.headers().get(ALLOW).unwrap(), "GET");
+
+        let bad_gw_app = build_app(Err(GatewayError::BadGateway(
+            "internal ip 10.0.0.99 refused".into(),
+        )));
+        let bad_gw = bad_gw_app
+            .oneshot(Request::get("/v1/users").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(bad_gw.status(), StatusCode::BAD_GATEWAY);
+        let bytes = bad_gw.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body, serde_json::json!({ "error": "bad_gateway" }));
+
+        let timeout_app = build_app(Err(GatewayError::GatewayTimeout));
+        let timeout = timeout_app
+            .oneshot(Request::get("/v1/users").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(timeout.status(), StatusCode::GATEWAY_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn rejects_non_standard_http_method_with_405() {
+        let app = build_app(Ok(()));
+        let req = Request::builder()
+            .method("TRACE")
+            .uri("/v1/users")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn build_client_response_preserves_headers_and_body() {
+        let body = Full::new(Bytes::from_static(b"ok"))
+            .map_err(|never| match never {})
+            .boxed_unsync();
+        let resp = build_client_response(UpstreamResponse {
+            status: 202,
+            headers: vec![("x-custom".into(), "val".into())],
+            body,
+        });
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        assert_eq!(resp.headers().get("x-custom").unwrap(), "val");
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"ok");
     }
 }

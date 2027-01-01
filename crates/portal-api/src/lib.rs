@@ -3,12 +3,15 @@
 pub mod config;
 pub mod routes;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
+use portal_adapters::AdapterError;
+use portal_adapters::http_forwarder::{HyperForwarder, ProxyBody};
 use portal_adapters::yaml_routes::YamlRouteConfigSource;
 use portal_core::Error as CoreError;
-use portal_core::gateway::RoutingTable;
-use portal_core::gateway::ports::RouteConfigSource;
+use portal_core::gateway::ports::{GatewayDeps, RouteConfigSource};
+use portal_core::gateway::{GatewayService, RoutingTable};
 use portal_runtime::readiness::Readiness;
 use thiserror::Error;
 use tokio::sync::watch;
@@ -26,9 +29,25 @@ pub enum Error {
     #[error("gateway manifest error: {0}")]
     Gateway(#[from] CoreError),
 
+    /// Driven adapter initialization failed.
+    #[error("adapter error: {0}")]
+    Adapter(#[from] AdapterError),
+
     /// HTTP listener or server error.
     #[error("http server error: {0}")]
     Http(#[from] std::io::Error),
+}
+
+struct ApiDeps {
+    forwarder: HyperForwarder,
+}
+
+impl GatewayDeps<ProxyBody> for ApiDeps {
+    type Forwarder = HyperForwarder;
+
+    fn forwarder(&self) -> &Self::Forwarder {
+        &self.forwarder
+    }
 }
 
 /// Starts `portal-api` and runs until `SIGINT` or `SIGTERM`.
@@ -59,6 +78,12 @@ async fn boot(cfg: ApiConfig) -> Result<(), Error> {
         "loaded gateway routing table"
     );
 
+    let forwarder = HyperForwarder::new(
+        cfg.gateway.upstream_connect_timeout(),
+        cfg.gateway.upstream_timeout(),
+    )?;
+    let gateway = Arc::new(GatewayService::new(routing_table, ApiDeps { forwarder }));
+
     // DB-less gateway readiness (ADR-0004): upstream services are deliberately
     // excluded from `/readyz` so one unhealthy backend never removes the entire
     // gateway from rotation.
@@ -74,10 +99,18 @@ async fn boot(cfg: ApiConfig) -> Result<(), Error> {
     let addr = listener.local_addr()?;
     tracing::info!(%addr, "portal-api listening");
 
-    let app = routes::router(readiness);
-    let serve_result = axum::serve(listener, app)
-        .with_graceful_shutdown(portal_runtime::shutdown::signal())
-        .await;
+    let app = routes::router(
+        gateway,
+        readiness,
+        cfg.gateway.max_concurrent_requests,
+        cfg.gateway.request_timeout(),
+    );
+    let serve_result = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(portal_runtime::shutdown::signal())
+    .await;
 
     let _ = stop_tx.send(true);
     let _ = evaluator.await;

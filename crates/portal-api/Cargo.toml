@@ -7,8 +7,10 @@ publish.workspace = true
 
 [dependencies]
 axum.workspace = true
+bytes.workspace = true
 config.workspace = true
 http.workspace = true
+http-body-util.workspace = true
 portal-adapters = { path = "../portal-adapters" }
 portal-core = { path = "../portal-core" }
 portal-runtime = { path = "../portal-runtime" }
@@ -16,13 +18,13 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-http-body-util.workspace = true
+async-trait.workspace = true
 portal-runtime = { path = "../portal-runtime", features = ["testing"] }
-tower.workspace = true
 
 [lints]
 workspace = true
