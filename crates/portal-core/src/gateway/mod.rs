@@ -202,7 +202,13 @@ impl RoutingTable {
     }
 }
 
-fn normalize_rule_headers(
+/// Validates and normalizes rule header names to lowercase, rejecting invalid names,
+/// control characters, or case-colliding duplicates.
+///
+/// # Errors
+///
+/// Returns [`Error::Validation`] if any header name/value is invalid or duplicated.
+pub fn normalize_rule_headers(
     rule_name: &str,
     headers: BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, Error> {
