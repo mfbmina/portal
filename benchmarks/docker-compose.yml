@@ -94,6 +94,19 @@ services:
     cpus: "2.0"
     mem_limit: 512m
 
+  envoy:
+    image: envoyproxy/envoy:v1.32-latest
+    depends_on:
+      upstream:
+        condition: service_healthy
+    command: ["-c", "/etc/envoy/envoy.yaml", "--concurrency", "2", "--log-level", "warn"]
+    volumes:
+      - ./configs/envoy.yaml:/etc/envoy/envoy.yaml:ro
+    ports:
+      - "8003:10000"
+    cpus: "2.0"
+    mem_limit: 512m
+
   k6:
     image: grafana/k6:0.55.0
     profiles: ["tools"]

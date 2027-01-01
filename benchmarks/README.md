@@ -19,9 +19,9 @@ docker compose up -d --build upstream portal
 docker compose run --rm -e RATE=2000 -e DURATION=5m k6 run /scripts/load.js
 ```
 
-## 2. Performance Comparison (`portal` vs. `kong` vs. `traefik`)
+## 2. Performance Comparison (`portal` vs. `kong` vs. `traefik` vs. `envoy`)
 
-Runs `oha` sequentially against all three gateways for both max throughput (closed-loop concurrency) and fixed-rate tail latency (open-loop `-q`):
+Runs `oha` sequentially against all four gateways for both max throughput (closed-loop concurrency) and fixed-rate tail latency (open-loop `-q`), sampling active container CPU % and memory during each run:
 
 ```bash
 cd benchmarks
