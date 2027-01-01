@@ -169,6 +169,11 @@ fn anchor_regex(raw: &str, kind: &str) -> Result<String, Error> {
             "{kind} regex {raw:?} must be non-empty and free of control characters"
         )));
     }
+    // Validate the standalone pattern first so unbalanced parens cannot break out of `^(?:...)$`.
+    RegexBuilder::new(raw)
+        .size_limit(MAX_REGEX_SIZE_BYTES)
+        .build()
+        .map_err(|err| Error::Validation(format!("invalid {kind} regex {raw:?}: {err}")))?;
     Ok(format!("^(?:{raw})$"))
 }
 
@@ -1452,20 +1457,25 @@ mod tests {
 
     #[test]
     fn rejects_invalid_regex_patterns_at_compile_time() {
-        let res = RoutingTable::compile(GatewayConfig {
-            services: vec![sample_service("svc", "http://127.0.0.1:9001")],
-            rules: vec![RoutingRule {
-                name: "bad-regex".into(),
-                priority: None,
-                hosts: vec![],
-                paths: vec![PathPattern::Regex("/v1/(unclosed".into())],
-                methods: vec![],
-                headers: BTreeMap::new(),
-                service: "svc".into(),
-                target: TargetOverride::default(),
-            }],
-        });
-        assert!(matches!(res, Err(Error::Validation(_))));
+        for bad in ["/v1/(unclosed", "/v1/users)|(?:/admin"] {
+            let res = RoutingTable::compile(GatewayConfig {
+                services: vec![sample_service("svc", "http://127.0.0.1:9001")],
+                rules: vec![RoutingRule {
+                    name: "bad-regex".into(),
+                    priority: None,
+                    hosts: vec![],
+                    paths: vec![PathPattern::Regex(bad.into())],
+                    methods: vec![],
+                    headers: BTreeMap::new(),
+                    service: "svc".into(),
+                    target: TargetOverride::default(),
+                }],
+            });
+            assert!(
+                matches!(res, Err(Error::Validation(_))),
+                "expected Validation error for {bad:?}"
+            );
+        }
     }
 
     #[test]
