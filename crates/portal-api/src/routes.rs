@@ -16,7 +16,7 @@ use axum::{BoxError, Json, Router};
 use http_body_util::BodyExt;
 use portal_adapters::http_forwarder::{BodyError, ForwardBody};
 use portal_core::gateway::GatewayService;
-use portal_core::gateway::model::{GatewayError, HttpMethod, IncomingRequest};
+use portal_core::gateway::model::{GatewayError, HttpMethod, IncomingRequest, UpgradeProtocol};
 use portal_core::gateway::ports::GatewayDeps;
 use portal_runtime::http_telemetry::{ErrorCause, HttpTelemetryLayer, RuleLabel};
 use portal_runtime::readiness::Readiness;
@@ -101,8 +101,23 @@ async fn proxy_request<D: GatewayDeps<ForwardBody> + 'static>(
     State(gateway): State<Arc<GatewayService<D>>>,
     mut req: Request,
 ) -> Response {
-    let Some(method) = parse_http_method(req.method()) else {
-        return error_response(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", None);
+    let (method, requested_upgrade, on_upgrade) = if *req.method() == Method::CONNECT {
+        let Some(raw_proto) =
+            portal_adapters::http_forwarder::extract_extended_connect_protocol(&req)
+        else {
+            return error_response(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", None);
+        };
+        let Ok(proto) = UpgradeProtocol::parse(raw_proto) else {
+            return error_response(StatusCode::BAD_REQUEST, "bad_request", None);
+        };
+        let upgrade = portal_adapters::http_forwarder::extract_extended_connect_upgrade(&mut req);
+        (HttpMethod::Get, Some(proto), upgrade)
+    } else {
+        let Some(method) = parse_http_method(req.method()) else {
+            return error_response(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", None);
+        };
+        let upgrade = portal_adapters::http_forwarder::extract_upgrade(&mut req);
+        (method, None, upgrade)
     };
 
     let peer_ip = req
@@ -114,8 +129,6 @@ async fn proxy_request<D: GatewayDeps<ForwardBody> + 'static>(
                 .get::<ConnectInfo<portal_runtime::http::PeerAddr>>()
                 .map(|ConnectInfo(portal_runtime::http::PeerAddr(addr))| addr.ip().to_string())
         });
-
-    let on_upgrade = portal_adapters::http_forwarder::extract_upgrade(&mut req);
 
     let (parts, body) = req.into_parts();
     let path = parts.uri.path().to_owned();
@@ -151,6 +164,7 @@ async fn proxy_request<D: GatewayDeps<ForwardBody> + 'static>(
                 .boxed_unsync(),
             on_upgrade,
         ),
+        requested_upgrade,
     };
 
     let outcome = gateway.forward_request_with_rule(incoming).await;
@@ -487,5 +501,29 @@ mod tests {
             resp.headers().get("x-matched-rule").unwrap(),
             "google-users"
         );
+    }
+
+    #[tokio::test]
+    async fn rejects_plain_connect_and_unknown_extended_connect_protocol() {
+        let app = build_app(Ok(()));
+
+        let plain_connect = Request::builder()
+            .method(Method::CONNECT)
+            .uri("http://localhost/v1/users")
+            .body(Body::empty())
+            .unwrap();
+        let resp1 = app.clone().oneshot(plain_connect).await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        let mut bad_proto = Request::builder()
+            .method(Method::CONNECT)
+            .uri("http://localhost/v1/users")
+            .body(Body::empty())
+            .unwrap();
+        bad_proto
+            .extensions_mut()
+            .insert(hyper::ext::Protocol::from_static("h2c"));
+        let resp2 = app.clone().oneshot(bad_proto).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::BAD_REQUEST);
     }
 }

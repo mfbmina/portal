@@ -78,6 +78,24 @@ pub fn extract_upgrade<B>(req: &mut http::Request<B>) -> Option<hyper::upgrade::
     has_upgrade.then(|| hyper::upgrade::on(req))
 }
 
+/// Extracts the `:protocol` value from an HTTP/2 Extended CONNECT request, if present.
+#[must_use]
+pub fn extract_extended_connect_protocol<B>(req: &http::Request<B>) -> Option<&str> {
+    req.extensions()
+        .get::<hyper::ext::Protocol>()
+        .map(hyper::ext::Protocol::as_str)
+}
+
+/// Extracts [`hyper::upgrade::OnUpgrade`] from an HTTP/2 Extended CONNECT request.
+pub fn extract_extended_connect_upgrade<B>(
+    req: &mut http::Request<B>,
+) -> Option<hyper::upgrade::OnUpgrade> {
+    req.extensions()
+        .get::<hyper::ext::Protocol>()
+        .is_some()
+        .then(|| hyper::upgrade::on(req))
+}
+
 fn has_upgrade_token(header_val: &str) -> bool {
     header_val
         .split(',')
@@ -344,8 +362,24 @@ impl UpstreamForwarder<ForwardBody> for HyperForwarder {
         };
         let method = to_http_method(request.method);
 
-        let is_authorized_upgrade = request.body.on_upgrade.is_some()
-            && is_authorized_upgrade_request(&request.headers, &request.allowed_upgrades);
+        let is_extended_connect = request.requested_upgrade.is_some();
+        if let Some(proto) = request.requested_upgrade
+            && (!request.allowed_upgrades.contains(&proto) || request.body.on_upgrade.is_none())
+        {
+            call_guard.finish(Outcome::Failed(Some("upgrade_forbidden")));
+            let empty = Empty::<Bytes>::new()
+                .map_err(|never| match never {})
+                .boxed_unsync();
+            return Ok(UpstreamResponse {
+                status: StatusCode::UPGRADE_REQUIRED.as_u16(),
+                headers: vec![],
+                body: ForwardBody::new(empty),
+            });
+        }
+
+        let is_authorized_upgrade = is_extended_connect
+            || (request.body.on_upgrade.is_some()
+                && is_authorized_upgrade_request(&request.headers, &request.allowed_upgrades));
 
         let upgrade_permit = if is_authorized_upgrade {
             match self.upgrade_semaphore.clone().try_acquire_owned() {
@@ -366,6 +400,9 @@ impl UpstreamForwarder<ForwardBody> for HyperForwarder {
         };
         let mut headers = http::HeaderMap::new();
         copy_sanitized_request_headers(&request, &mut headers, header_policy);
+        if let Some(proto) = request.requested_upgrade {
+            apply_h1_upgrade_headers(&mut headers, proto);
+        }
 
         let ForwardBody { body, on_upgrade } = request.body;
         let mut outbound = match Request::builder().method(method).uri(uri).body(body) {
@@ -408,6 +445,12 @@ impl UpstreamForwarder<ForwardBody> for HyperForwarder {
 
         let status = response.status();
         let is_101_upgrade = is_authorized_upgrade && status == StatusCode::SWITCHING_PROTOCOLS;
+        if is_extended_connect && status.is_success() && !is_101_upgrade {
+            return Err(GatewayError::BadGateway(
+                "upstream returned 2xx instead of 101 Switching Protocols for extended connect"
+                    .into(),
+            ));
+        }
         if is_101_upgrade
             && !is_authorized_upgrade_response(response.headers(), &request.allowed_upgrades)
         {
@@ -436,9 +479,19 @@ impl UpstreamForwarder<ForwardBody> for HyperForwarder {
             let empty = Empty::<Bytes>::new()
                 .map_err(|never| match never {})
                 .boxed_unsync();
+            let client_status = if is_extended_connect {
+                StatusCode::OK.as_u16()
+            } else {
+                status.as_u16()
+            };
+            let client_headers = if is_extended_connect {
+                vec![]
+            } else {
+                resp_headers
+            };
             return Ok(UpstreamResponse {
-                status: status.as_u16(),
-                headers: resp_headers,
+                status: client_status,
+                headers: client_headers,
                 body: ForwardBody::new(empty),
             });
         }
@@ -475,6 +528,7 @@ impl UpstreamForwarder<ProxyBody> for HyperForwarder {
             original_proto: request.original_proto,
             allowed_upgrades: request.allowed_upgrades,
             body: ForwardBody::new(request.body),
+            requested_upgrade: None,
         };
         let resp = <Self as UpstreamForwarder<ForwardBody>>::forward(self, forwarded).await?;
         Ok(UpstreamResponse {
@@ -666,6 +720,29 @@ where
     let _ = c_write.shutdown().await;
     let _ = u_write.shutdown().await;
     Ok(())
+}
+
+fn apply_h1_upgrade_headers(headers: &mut http::HeaderMap, proto: UpgradeProtocol) {
+    headers.insert(
+        http::header::CONNECTION,
+        HeaderValue::from_static("Upgrade"),
+    );
+    headers.insert(
+        http::header::UPGRADE,
+        HeaderValue::from_static(proto.as_str()),
+    );
+    if !headers.contains_key("sec-websocket-version") {
+        headers.insert(
+            HeaderName::from_static("sec-websocket-version"),
+            HeaderValue::from_static("13"),
+        );
+    }
+    if !headers.contains_key("sec-websocket-key") {
+        headers.insert(
+            HeaderName::from_static("sec-websocket-key"),
+            HeaderValue::from_static("AAAAAAAAAAAAAAAAAAAAAA=="),
+        );
+    }
 }
 
 fn is_authorized_upgrade_request(
@@ -968,6 +1045,7 @@ mod tests {
                 original_proto: Some("https".into()),
                 body: text_body("payload"),
                 allowed_upgrades: vec![],
+                requested_upgrade: None,
             })
             .await
             .unwrap();
@@ -1066,6 +1144,7 @@ mod tests {
                 original_proto: None,
                 body: empty_body(),
                 allowed_upgrades: vec![],
+                requested_upgrade: None,
             })
             .instrument(parent_span)
             .await
@@ -1104,6 +1183,7 @@ mod tests {
                 original_proto: None,
                 body: empty_body(),
                 allowed_upgrades: vec![],
+                requested_upgrade: None,
             })
             .await
             .unwrap_err();
@@ -1128,6 +1208,7 @@ mod tests {
                 original_proto: None,
                 body: empty_body(),
                 allowed_upgrades: vec![],
+                requested_upgrade: None,
             })
             .await
             .unwrap_err();
@@ -1207,6 +1288,7 @@ mod tests {
                 original_proto: None,
                 body: empty_body(),
                 allowed_upgrades: vec![],
+                requested_upgrade: None,
             })
             .await
             .unwrap();
@@ -1230,6 +1312,7 @@ mod tests {
                 original_proto: None,
                 body: empty_body(),
                 allowed_upgrades: vec![],
+                requested_upgrade: None,
             })
             .await
             .unwrap_err();
@@ -1254,6 +1337,7 @@ mod tests {
                 original_proto: None,
                 body: empty_body(),
                 allowed_upgrades: vec![],
+                requested_upgrade: None,
             })
             .await
             .unwrap_err();
@@ -1458,6 +1542,7 @@ mod tests {
                 original_proto: None,
                 allowed_upgrades: vec![UpgradeProtocol::WebSocket],
                 body: ForwardBody::with_upgrade(req.into_body(), on_upgrade),
+                requested_upgrade: None,
             })
             .await
             .unwrap_err();
@@ -1589,6 +1674,7 @@ mod tests {
                                         .boxed_unsync(),
                                     on_upgrade,
                                 ),
+                                requested_upgrade: None,
                             })
                             .await
                             .unwrap();
@@ -1698,6 +1784,7 @@ mod tests {
                     original_proto: None,
                     allowed_upgrades: vec![UpgradeProtocol::WebSocket],
                     body: ForwardBody::with_upgrade(req.into_body(), on_upgrade),
+                    requested_upgrade: None,
                 })
                 .await;
             if expected_err {
@@ -1723,5 +1810,174 @@ mod tests {
         let n = u_peer.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"ab");
         handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn forward_extended_connect_bridges_h2_to_h1_and_rejects_unauthorized() {
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = up_listener.accept().await.unwrap();
+            let mut buf = [0_u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+                )
+                .await;
+            while let Ok(n) = s.read(&mut buf).await {
+                if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let forwarder = HyperForwarder::new(Duration::from_secs(1), Duration::from_secs(2))
+            .unwrap()
+            .with_upgrade_config(Duration::from_secs(5), 4, stop_rx);
+
+        // 1. Disallowed rule returns 426 Upgrade Required without dialing upstream.
+        let mut disallowed_req = http::Request::new(empty_body());
+        disallowed_req
+            .extensions_mut()
+            .insert(hyper::ext::Protocol::from_static("websocket"));
+        assert_eq!(
+            extract_extended_connect_protocol(&disallowed_req),
+            Some("websocket")
+        );
+        let on_upgrade = extract_extended_connect_upgrade(&mut disallowed_req);
+        let resp_426 = forwarder
+            .forward(UpstreamRequest {
+                rule_name: "r".into(),
+                service_name: "s".into(),
+                method: HttpMethod::Get,
+                upstream_base_url: UpstreamBaseUrl::parse(&format!("http://{up_addr}")).unwrap(),
+                upstream_path: "/ws".into(),
+                raw_query: None,
+                headers: vec![],
+                client_ip: None,
+                original_host: None,
+                original_proto: None,
+                allowed_upgrades: vec![],
+                requested_upgrade: Some(UpgradeProtocol::WebSocket),
+                body: ForwardBody::with_upgrade(disallowed_req.into_body(), on_upgrade),
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp_426.status, 426);
+
+        // 1b. Upstream returning 200 OK instead of 101 to Extended CONNECT must fail with 502.
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = ok_listener.accept().await.unwrap();
+            let mut buf = [0_u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        });
+        let mut ok_req = http::Request::new(empty_body());
+        ok_req
+            .extensions_mut()
+            .insert(hyper::ext::Protocol::from_static("websocket"));
+        let ok_upgrade = extract_extended_connect_upgrade(&mut ok_req);
+        let err_502 = forwarder
+            .forward(UpstreamRequest {
+                rule_name: "r".into(),
+                service_name: "s".into(),
+                method: HttpMethod::Get,
+                upstream_base_url: UpstreamBaseUrl::parse(&format!("http://{ok_addr}")).unwrap(),
+                upstream_path: "/ws".into(),
+                raw_query: None,
+                headers: vec![],
+                client_ip: None,
+                original_host: None,
+                original_proto: None,
+                allowed_upgrades: vec![UpgradeProtocol::WebSocket],
+                requested_upgrade: Some(UpgradeProtocol::WebSocket),
+                body: ForwardBody::with_upgrade(ok_req.into_body(), ok_upgrade),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err_502, GatewayError::BadGateway(_)));
+
+        // 2. Authorized H2 Extended CONNECT bridges to H1 101 and returns 200 OK.
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let fwd_clone = forwarder.clone();
+        tokio::spawn(async move {
+            let (stream, _) = gw_listener.accept().await.unwrap();
+            let svc =
+                hyper::service::service_fn(move |mut req: http::Request<hyper::body::Incoming>| {
+                    let fwd = fwd_clone.clone();
+                    async move {
+                        let proto = extract_extended_connect_protocol(&req)
+                            .and_then(|p| UpgradeProtocol::parse(p).ok());
+                        let on_upgrade = extract_extended_connect_upgrade(&mut req);
+                        let resp = fwd
+                            .forward(UpstreamRequest {
+                                rule_name: "r".into(),
+                                service_name: "s".into(),
+                                method: HttpMethod::Get,
+                                upstream_base_url: UpstreamBaseUrl::parse(&format!(
+                                    "http://{up_addr}"
+                                ))
+                                .unwrap(),
+                                upstream_path: "/ws".into(),
+                                raw_query: None,
+                                headers: vec![],
+                                client_ip: None,
+                                original_host: None,
+                                original_proto: None,
+                                allowed_upgrades: vec![UpgradeProtocol::WebSocket],
+                                requested_upgrade: proto,
+                                body: ForwardBody::with_upgrade(
+                                    req.into_body()
+                                        .map_err(|e| Box::new(e) as BodyError)
+                                        .boxed_unsync(),
+                                    on_upgrade,
+                                ),
+                            })
+                            .await
+                            .unwrap();
+                        let mut out = http::Response::new(resp.body.body);
+                        *out.status_mut() = StatusCode::from_u16(resp.status).unwrap();
+                        Ok::<_, std::convert::Infallible>(out)
+                    }
+                });
+            let mut b = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+            b.enable_connect_protocol();
+            let _ = b.serve_connection(TokioIo::new(stream), svc).await;
+        });
+
+        let stream = tokio::net::TcpStream::connect(gw_addr).await.unwrap();
+        let (mut sender, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut req = http::Request::builder()
+            .method(Method::CONNECT)
+            .uri("http://localhost/ws")
+            .body(empty_body())
+            .unwrap();
+        req.extensions_mut()
+            .insert(hyper::ext::Protocol::from_static("websocket"));
+        let mut resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let upgraded = hyper::upgrade::on(&mut resp).await.unwrap();
+        let mut io = TokioIo::new(upgraded);
+        io.write_all(b"h2-unit").await.unwrap();
+        let mut echo = [0_u8; 16];
+        let n = io.read(&mut echo).await.unwrap();
+        assert_eq!(&echo[..n], b"h2-unit");
+
+        let _ = stop_tx.send(true);
+        forwarder.drain_upgrades(Duration::from_secs(2)).await;
     }
 }

@@ -119,6 +119,7 @@ fn bounded_method(method: &Method) -> &'static str {
         Method::DELETE => "DELETE",
         Method::HEAD => "HEAD",
         Method::OPTIONS => "OPTIONS",
+        Method::CONNECT => "CONNECT",
         _ => "OTHER",
     }
 }

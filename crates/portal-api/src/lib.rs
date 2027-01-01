@@ -121,14 +121,14 @@ async fn boot(cfg: ApiConfig) -> Result<(), Error> {
         telemetry,
     );
     let shutdown_tx = stop_tx.clone();
-    let serve_result = axum::serve(
+    let serve_result = portal_runtime::http::serve_with_connect_protocol(
         portal_runtime::http::NoDelayListener::new(listener),
-        app.into_make_service_with_connect_info::<portal_runtime::http::PeerAddr>(),
+        app,
+        async move {
+            portal_runtime::shutdown::signal().await;
+            let _ = shutdown_tx.send(true);
+        },
     )
-    .with_graceful_shutdown(async move {
-        portal_runtime::shutdown::signal().await;
-        let _ = shutdown_tx.send(true);
-    })
     .await;
 
     let _ = stop_tx.send(true);
