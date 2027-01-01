@@ -419,10 +419,13 @@ fn copy_sanitized_request_headers(request: &UpstreamRequest<ProxyBody>, out: &mu
         out.insert(HeaderName::from_static("x-forwarded-proto"), hv);
     }
 
-    let cx = tracing::Span::current().context();
-    opentelemetry::global::get_text_map_propagator(|prop| {
-        prop.inject_context(&cx, &mut HeaderInjector(out));
-    });
+    let span = tracing::Span::current();
+    if !span.is_disabled() {
+        let cx = span.context();
+        opentelemetry::global::get_text_map_propagator(|prop| {
+            prop.inject_context(&cx, &mut HeaderInjector(out));
+        });
+    }
 }
 
 fn sanitize_response_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
