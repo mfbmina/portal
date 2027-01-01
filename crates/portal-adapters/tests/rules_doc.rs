@@ -207,6 +207,18 @@ fn docs_rules_examples_parse_compile_and_match_as_documented() {
     assert_eq!(host_hdr_match.rule_name, "legacy-users-search");
     assert_eq!(host_hdr_match.method, HttpMethod::Post);
     assert_eq!(host_hdr_match.upstream_path, "/v2/users/search");
+
+    let (_, explicit_prio_table) = valid_tables
+        .iter()
+        .find(|(name, _)| name.as_deref() == Some("explicit-priority"))
+        .expect(
+            "docs/rules.md must include a <!-- portal:valid name=\"explicit-priority\" --> example",
+        );
+
+    let prio_match = explicit_prio_table
+        .match_request("/v1/users", HttpMethod::Get, None, &[])
+        .expect("explicit higher priority rule should win");
+    assert_eq!(prio_match.rule_name, "catch-all-override");
 }
 
 #[test]

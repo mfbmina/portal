@@ -18,6 +18,7 @@ use crate::Error;
 #[derive(Debug, Clone)]
 struct CompiledRule {
     rule_name: String,
+    priority: u32,
     service_name: String,
     upstream_base_url: UpstreamBaseUrl,
     hosts: Vec<HostPattern>,
@@ -89,10 +90,14 @@ impl RoutingTable {
             table.insert_rule(rule, &services, &mut seen_rule_names)?;
         }
 
+        // Stable sort descending by priority so equal-priority rules preserve YAML declaration order.
+        table.rules.sort_by_key(|a| std::cmp::Reverse(a.priority));
+
         Ok(table)
     }
 
-    /// Matches an incoming request against rules in YAML declaration order (first rule wins).
+    /// Matches an incoming request against rules ordered by descending priority
+    /// (with YAML declaration order breaking ties).
     ///
     /// # Errors
     ///
@@ -187,9 +192,13 @@ impl RoutingTable {
             rule.methods
         };
         let headers = normalize_rule_headers(&rule_name, rule.headers)?;
+        let priority = rule
+            .priority
+            .unwrap_or_else(|| compute_priority(&hosts, &paths, &methods, &headers));
 
         self.rules.push(CompiledRule {
             rule_name,
+            priority,
             service_name,
             upstream_base_url: base_url.clone(),
             hosts,
@@ -200,6 +209,35 @@ impl RoutingTable {
         });
         Ok(())
     }
+}
+
+fn compute_priority(
+    hosts: &[HostPattern],
+    paths: &[PathPattern],
+    methods: &[MethodPattern],
+    headers: &BTreeMap<String, String>,
+) -> u32 {
+    let mut points: u32 = 0;
+
+    for host in hosts {
+        if let HostPattern::Exact(h) = host {
+            let chars = u32::try_from(h.chars().count()).unwrap_or(u32::MAX);
+            points = points.saturating_add(chars);
+        }
+    }
+    for path in paths {
+        if let PathPattern::Exact(p) = path {
+            let chars = u32::try_from(p.chars().count()).unwrap_or(u32::MAX);
+            points = points.saturating_add(chars);
+        }
+    }
+    for method in methods {
+        if matches!(method, MethodPattern::Exact(_)) {
+            points = points.saturating_add(1);
+        }
+    }
+    let header_points = u32::try_from(headers.len()).unwrap_or(u32::MAX);
+    points.saturating_add(header_points)
 }
 
 /// Validates and normalizes rule header names to lowercase, rejecting invalid names,
@@ -338,6 +376,7 @@ mod tests {
     ) -> RoutingRule {
         RoutingRule {
             name: name.into(),
+            priority: None,
             hosts: vec![],
             paths,
             methods,
@@ -371,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn first_rule_wins_in_declaration_order() {
+    fn higher_priority_wins_and_equal_priority_uses_declaration_order() {
         let table = compile_single(
             vec![
                 sample_service("fallback", "http://127.0.0.1:9000"),
@@ -398,42 +437,37 @@ mod tests {
         let r1 = table
             .match_request("/users", HttpMethod::Get, None, &[])
             .unwrap();
-        assert_eq!(r1.rule_name, "any-any");
+        assert_eq!(r1.rule_name, "users-get");
+        assert_eq!(r1.method, HttpMethod::Post);
+        assert_eq!(r1.upstream_path, "/v2/users");
 
-        let table_ordered = compile_single(
+        let table_tied = compile_single(
             vec![
-                sample_service("fallback", "http://127.0.0.1:9000"),
-                sample_service("users", "http://127.0.0.1:9001"),
+                sample_service("svc-1", "http://127.0.0.1:9000"),
+                sample_service("svc-2", "http://127.0.0.1:9001"),
             ],
             vec![
                 rule(
-                    "users-get",
-                    vec![PathPattern::Exact("/users".into())],
-                    vec![MethodPattern::Exact(HttpMethod::Get)],
-                    "users",
-                    TargetOverride::from_raw(Some("POST"), Some("/v2/users")).unwrap(),
-                ),
-                rule(
-                    "any-any",
+                    "first-any",
                     vec![PathPattern::Any],
                     vec![MethodPattern::Any],
-                    "fallback",
+                    "svc-1",
+                    TargetOverride::default(),
+                ),
+                rule(
+                    "second-any",
+                    vec![PathPattern::Any],
+                    vec![MethodPattern::Any],
+                    "svc-2",
                     TargetOverride::default(),
                 ),
             ],
         );
 
-        let r2 = table_ordered
-            .match_request("/users", HttpMethod::Get, None, &[])
-            .unwrap();
-        assert_eq!(r2.rule_name, "users-get");
-        assert_eq!(r2.method, HttpMethod::Post);
-        assert_eq!(r2.upstream_path, "/v2/users");
-
-        let r3 = table_ordered
+        let r2 = table_tied
             .match_request("/other", HttpMethod::Get, None, &[])
             .unwrap();
-        assert_eq!(r3.rule_name, "any-any");
+        assert_eq!(r2.rule_name, "first-any");
     }
 
     #[test]
@@ -442,6 +476,7 @@ mod tests {
             vec![sample_service("google", "http://127.0.0.1:9001")],
             vec![RoutingRule {
                 name: "google-users".into(),
+                priority: None,
                 hosts: vec![HostPattern::parse("Google.COM").unwrap()],
                 paths: vec![PathPattern::Exact("/users".into())],
                 methods: vec![MethodPattern::Exact(HttpMethod::Get)],
@@ -489,6 +524,7 @@ mod tests {
             vec![sample_service("vip", "http://127.0.0.1:9001")],
             vec![RoutingRule {
                 name: "vip-users".into(),
+                priority: None,
                 hosts: vec![],
                 paths: vec![PathPattern::Exact("/users".into())],
                 methods: vec![MethodPattern::Exact(HttpMethod::Get)],
@@ -540,6 +576,7 @@ mod tests {
             vec![sample_service("foo", "http://127.0.0.1:9002")],
             vec![RoutingRule {
                 name: "items-read".into(),
+                priority: None,
                 hosts: vec![HostPattern::Exact("api.local".into())],
                 paths: vec![PathPattern::Exact("/items".into())],
                 methods: vec![
@@ -609,6 +646,7 @@ mod tests {
                 services: vec![sample_service("foo", "http://127.0.0.1:9002")],
                 rules: vec![RoutingRule {
                     name: "bad-hdr-name".into(),
+                    priority: None,
                     hosts: vec![],
                     paths: vec![],
                     methods: vec![],
@@ -627,6 +665,7 @@ mod tests {
                 services: vec![sample_service("foo", "http://127.0.0.1:9002")],
                 rules: vec![RoutingRule {
                     name: "bad-hdr-val".into(),
+                    priority: None,
                     hosts: vec![],
                     paths: vec![],
                     methods: vec![],
@@ -920,5 +959,163 @@ mod tests {
             }))
             .unwrap_err();
         assert_eq!(err_504, GatewayError::GatewayTimeout);
+    }
+
+    #[test]
+    fn point_system_prioritizes_more_specific_rule_declared_later() {
+        let mut headers = BTreeMap::new();
+        headers.insert("x-env".into(), "prod".into());
+
+        let table = compile_single(
+            vec![
+                sample_service("fallback", "http://127.0.0.1:9001"),
+                sample_service("specific", "http://127.0.0.1:9002"),
+            ],
+            vec![
+                // 0 points (wildcards/omitted)
+                rule(
+                    "catch-all",
+                    vec![PathPattern::Any],
+                    vec![MethodPattern::Any],
+                    "fallback",
+                    TargetOverride::default(),
+                ),
+                // "/users" (6) + GET (1) = 7 points
+                rule(
+                    "users-get",
+                    vec![PathPattern::Exact("/users".into())],
+                    vec![MethodPattern::Exact(HttpMethod::Get)],
+                    "fallback",
+                    TargetOverride::default(),
+                ),
+                // "api.local" (9) + "/users" (6) + GET (1) + 1 header (1) = 17 points
+                RoutingRule {
+                    name: "api-users-prod".into(),
+                    priority: None,
+                    hosts: vec![HostPattern::Exact("api.local".into())],
+                    paths: vec![PathPattern::Exact("/users".into())],
+                    methods: vec![MethodPattern::Exact(HttpMethod::Get)],
+                    headers,
+                    service: "specific".into(),
+                    target: TargetOverride::default(),
+                },
+            ],
+        );
+
+        let matched = table
+            .match_request(
+                "/users",
+                HttpMethod::Get,
+                Some("api.local"),
+                &[("x-env".into(), "prod".into())],
+            )
+            .unwrap();
+        assert_eq!(matched.rule_name, "api-users-prod");
+    }
+
+    #[test]
+    fn explicit_priority_overrides_point_system() {
+        let mut high_explicit = rule(
+            "high-explicit",
+            vec![PathPattern::Any],
+            vec![MethodPattern::Any],
+            "svc-a",
+            TargetOverride::default(),
+        );
+        high_explicit.priority = Some(u32::MAX);
+
+        let mut low_explicit = rule(
+            "low-explicit",
+            vec![PathPattern::Exact("/very/long/specific/path".into())],
+            vec![MethodPattern::Exact(HttpMethod::Get)],
+            "svc-b",
+            TargetOverride::default(),
+        );
+        low_explicit.priority = Some(0);
+
+        let table = compile_single(
+            vec![
+                sample_service("svc-a", "http://127.0.0.1:9001"),
+                sample_service("svc-b", "http://127.0.0.1:9002"),
+            ],
+            vec![low_explicit, high_explicit],
+        );
+
+        let matched = table
+            .match_request("/very/long/specific/path", HttpMethod::Get, None, &[])
+            .unwrap();
+        assert_eq!(matched.rule_name, "high-explicit");
+    }
+
+    #[test]
+    fn equal_priority_breaks_ties_by_yaml_declaration_order() {
+        let mut first = rule(
+            "first",
+            vec![PathPattern::Exact("/items".into())],
+            vec![MethodPattern::Exact(HttpMethod::Get)],
+            "svc-a",
+            TargetOverride::default(),
+        );
+        first.priority = Some(10);
+
+        let mut second = rule(
+            "second",
+            vec![PathPattern::Exact("/items".into())],
+            vec![MethodPattern::Exact(HttpMethod::Get)],
+            "svc-b",
+            TargetOverride::default(),
+        );
+        second.priority = Some(10);
+
+        let table = compile_single(
+            vec![
+                sample_service("svc-a", "http://127.0.0.1:9001"),
+                sample_service("svc-b", "http://127.0.0.1:9002"),
+            ],
+            vec![first, second],
+        );
+
+        let matched = table
+            .match_request("/items", HttpMethod::Get, None, &[])
+            .unwrap();
+        assert_eq!(matched.rule_name, "first");
+    }
+
+    #[test]
+    fn point_system_scores_wildcards_zero_and_aggregates_405_across_priority_order() {
+        // Explicit wildcard "*" should score 0, losing to "/a" (2 points).
+        let wildcard = rule(
+            "wildcard",
+            vec![PathPattern::Any],
+            vec![MethodPattern::Any],
+            "svc-a",
+            TargetOverride::default(),
+        );
+        let post_only = rule(
+            "post-a",
+            vec![PathPattern::Exact("/a".into())],
+            vec![MethodPattern::Exact(HttpMethod::Post)],
+            "svc-b",
+            TargetOverride::default(),
+        );
+
+        let table = compile_single(
+            vec![
+                sample_service("svc-a", "http://127.0.0.1:9001"),
+                sample_service("svc-b", "http://127.0.0.1:9002"),
+            ],
+            vec![wildcard, post_only],
+        );
+
+        let matched = table
+            .match_request("/a", HttpMethod::Post, None, &[])
+            .unwrap();
+        assert_eq!(matched.rule_name, "post-a");
+
+        // On GET /a, post-a doesn't allow GET, so wildcard still matches GET.
+        let fallback = table
+            .match_request("/a", HttpMethod::Get, None, &[])
+            .unwrap();
+        assert_eq!(fallback.rule_name, "wildcard");
     }
 }

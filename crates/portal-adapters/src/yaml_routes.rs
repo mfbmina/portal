@@ -32,6 +32,8 @@ struct RawServiceYaml {
 struct RawRuleYaml {
     name: String,
     #[serde(default)]
+    priority: Option<i64>,
+    #[serde(default)]
     hosts: Vec<String>,
     #[serde(default)]
     paths: Vec<String>,
@@ -137,8 +139,22 @@ fn convert_rule(raw: RawRuleYaml) -> Result<RoutingRule, Error> {
         None => TargetOverride::default(),
     };
 
+    let priority = raw
+        .priority
+        .map(|p| {
+            u32::try_from(p).map_err(|_| {
+                Error::Validation(format!(
+                    "rule {:?} priority {p} must be between 0 and {}",
+                    raw.name,
+                    u32::MAX
+                ))
+            })
+        })
+        .transpose()?;
+
     Ok(RoutingRule {
         name: raw.name,
+        priority,
         hosts,
         paths,
         methods,
@@ -317,5 +333,43 @@ rules:
 "#;
         let err = YamlRouteConfigSource::parse_str(yaml).unwrap_err();
         assert!(matches!(err, Error::Validation(_)));
+    }
+
+    #[test]
+    fn parses_explicit_priority_within_u32_and_rejects_out_of_range() {
+        let yaml = r#"
+services:
+  - name: foo
+    url: http://127.0.0.1:9002
+rules:
+  - name: min-prio
+    priority: 0
+    service: foo
+  - name: max-prio
+    priority: 4294967295
+    service: foo
+"#;
+        let cfg = YamlRouteConfigSource::parse_str(yaml).unwrap();
+        assert_eq!(cfg.rules[0].priority, Some(0));
+        assert_eq!(cfg.rules[1].priority, Some(u32::MAX));
+
+        for bad_prio in ["-1", "4294967296"] {
+            let bad_yaml = format!(
+                r#"
+services:
+  - name: foo
+    url: http://127.0.0.1:9002
+rules:
+  - name: bad
+    priority: {bad_prio}
+    service: foo
+"#
+            );
+            let err = YamlRouteConfigSource::parse_str(&bad_yaml).unwrap_err();
+            assert!(
+                matches!(err, Error::Validation(_)),
+                "expected Validation error for priority {bad_prio}"
+            );
+        }
     }
 }

@@ -311,6 +311,8 @@ impl TargetOverride {
 pub struct RoutingRule {
     /// Mandatory unique rule name.
     pub name: String,
+    /// Optional explicit priority (`0..=u32::MAX`); when `None`, computed via the point system.
+    pub priority: Option<u32>,
     /// Normalized host patterns (defaults to `[HostPattern::Any]` when omitted/empty).
     pub hosts: Vec<HostPattern>,
     /// Normalized path patterns (defaults to `[PathPattern::Any]` when omitted/empty).
