@@ -281,6 +281,47 @@ pub struct ServiceTarget {
     pub name: String,
     /// Validated upstream base URL.
     pub url: UpstreamBaseUrl,
+    /// Default HTTP upgrade protocols allowed for rules targeting this service.
+    pub upgrades: Vec<UpgradeProtocol>,
+}
+
+/// Supported HTTP upgrade protocols for L7 tunneling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum UpgradeProtocol {
+    /// RFC 6455 / RFC 8441 WebSocket protocol (`websocket`).
+    WebSocket,
+}
+
+impl UpgradeProtocol {
+    /// Parses a supported upgrade protocol name (case-insensitive).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Validation`] if `raw` is not a supported upgrade protocol.
+    pub fn parse(raw: &str) -> Result<Self, Error> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("websocket") {
+            Ok(Self::WebSocket)
+        } else {
+            Err(Error::Validation(format!(
+                "unsupported upgrade protocol {raw:?}"
+            )))
+        }
+    }
+
+    /// Returns the canonical lowercase upgrade token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WebSocket => "websocket",
+        }
+    }
+}
+
+impl fmt::Display for UpgradeProtocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Optional target method and path overrides (`rules[].target` in YAML).
@@ -338,6 +379,8 @@ pub struct RoutingRule {
     pub service: String,
     /// Optional outbound method/path overrides.
     pub target: TargetOverride,
+    /// Optional per-rule upgrade protocol override (`None` inherits `service.upgrades`).
+    pub upgrades: Option<Vec<UpgradeProtocol>>,
 }
 
 /// Raw validated gateway configuration loaded from a [`RouteConfigSource`](super::ports::RouteConfigSource).
@@ -362,6 +405,8 @@ pub struct ResolvedTarget {
     pub upstream_base_url: UpstreamBaseUrl,
     /// Outbound path (joined with any `service.url` base path).
     pub upstream_path: String,
+    /// Effective upgrade protocols authorized for this matched rule.
+    pub allowed_upgrades: Vec<UpgradeProtocol>,
 }
 
 /// Typed match failure returned by [`RoutingTable::match_request`](super::RoutingTable::match_request).
@@ -422,6 +467,8 @@ pub struct UpstreamRequest<B> {
     pub original_host: Option<String>,
     /// Original scheme for `X-Forwarded-Proto`.
     pub original_proto: Option<String>,
+    /// Effective upgrade protocols authorized for this request.
+    pub allowed_upgrades: Vec<UpgradeProtocol>,
     /// Opaque streaming request body.
     pub body: B,
 }

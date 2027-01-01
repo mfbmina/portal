@@ -295,6 +295,7 @@ mod tests {
                 services: vec![ServiceTarget {
                     name: "users".into(),
                     url: UpstreamBaseUrl::parse("http://127.0.0.1:9001").unwrap(),
+                    upgrades: vec![],
                 }],
                 rules: vec![RoutingRule {
                     name: "users-get".into(),
@@ -305,6 +306,7 @@ mod tests {
                     headers: BTreeMap::new(),
                     service: "users".into(),
                     target: TargetOverride::default(),
+                    upgrades: None,
                 }],
             })
             .unwrap(),
@@ -428,6 +430,7 @@ mod tests {
                 services: vec![ServiceTarget {
                     name: "users".into(),
                     url: UpstreamBaseUrl::parse("http://127.0.0.1:9001").unwrap(),
+                    upgrades: vec![],
                 }],
                 rules: vec![RoutingRule {
                     name: "google-users".into(),
@@ -438,6 +441,7 @@ mod tests {
                     headers,
                     service: "users".into(),
                     target: TargetOverride::default(),
+                    upgrades: None,
                 }],
             })
             .unwrap(),
