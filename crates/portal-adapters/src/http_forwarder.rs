@@ -1,6 +1,10 @@
 //! Connection-pooled, streaming HTTP/HTTPS reverse-proxy adapter implementing [`UpstreamForwarder`].
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -65,6 +69,152 @@ impl From<ProxyBody> for ForwardBody {
     }
 }
 
+#[derive(Debug)]
+struct IdleTimeoutError(Duration);
+
+impl std::fmt::Display for IdleTimeoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "upstream stream idle timeout after {} ms",
+            self.0.as_millis()
+        )
+    }
+}
+
+impl std::error::Error for IdleTimeoutError {}
+
+struct StreamGuard {
+    _permit: OwnedSemaphorePermit,
+    started: Instant,
+    service: String,
+    rule: String,
+    streams_active: UpDownCounter<i64>,
+    stream_duration: Histogram<f64>,
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        let attrs = [
+            KeyValue::new("service", self.service.clone()),
+            KeyValue::new("rule", self.rule.clone()),
+        ];
+        self.streams_active.add(-1, &attrs);
+        self.stream_duration
+            .record(self.started.elapsed().as_secs_f64(), &attrs);
+    }
+}
+
+struct IdleTimeoutBody<B> {
+    inner: Pin<Box<B>>,
+    idle_timeout: Duration,
+    sleep: Pin<Box<tokio::time::Sleep>>,
+    shutdown_fut: Option<Pin<Box<dyn Future<Output = bool> + Send>>>,
+    already_stopped: bool,
+    _stream_guard: Option<StreamGuard>,
+}
+
+impl<B> IdleTimeoutBody<B> {
+    fn new(
+        inner: B,
+        idle_timeout: Duration,
+        shutdown: Option<watch::Receiver<bool>>,
+        stream_guard: Option<StreamGuard>,
+    ) -> Self {
+        let mut shutdown_fut: Option<Pin<Box<dyn Future<Output = bool> + Send>>> = None;
+        let mut already_stopped = false;
+        if let Some(mut rx) = shutdown {
+            if *rx.borrow() {
+                already_stopped = true;
+            } else {
+                shutdown_fut = Some(Box::pin(async move { rx.wait_for(|&v| v).await.is_ok() }));
+            }
+        }
+        Self {
+            inner: Box::pin(inner),
+            idle_timeout,
+            sleep: Box::pin(tokio::time::sleep(idle_timeout)),
+            shutdown_fut,
+            already_stopped,
+            _stream_guard: stream_guard,
+        }
+    }
+}
+
+impl<B> http_body::Body for IdleTimeoutBody<B>
+where
+    B: http_body::Body,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    type Data = B::Data;
+    type Error = BodyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        if self.already_stopped {
+            return Poll::Ready(None);
+        }
+        if let Some(fut) = &mut self.shutdown_fut {
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(true) => {
+                    self.already_stopped = true;
+                    self.shutdown_fut = None;
+                    return Poll::Ready(None);
+                }
+                Poll::Ready(false) => {
+                    self.shutdown_fut = None;
+                }
+                Poll::Pending => {}
+            }
+        }
+
+        if self.sleep.is_elapsed() {
+            return Poll::Ready(Some(Err(Box::new(IdleTimeoutError(self.idle_timeout)))));
+        }
+
+        match self.inner.as_mut().poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                let deadline = tokio::time::Instant::now() + self.idle_timeout;
+                self.sleep.as_mut().reset(deadline);
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(Box::new(err)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => match self.sleep.as_mut().poll(cx) {
+                Poll::Ready(()) => {
+                    Poll::Ready(Some(Err(Box::new(IdleTimeoutError(self.idle_timeout)))))
+                }
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+fn is_streaming_response<B: http_body::Body>(response: &http::Response<B>) -> bool {
+    if response.body().is_end_stream() {
+        return false;
+    }
+    let is_sse = response
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/event-stream"));
+    is_sse
+        || !response
+            .headers()
+            .contains_key(http::header::CONTENT_LENGTH)
+}
+
 /// Extracts a [`hyper::upgrade::OnUpgrade`] handle when the incoming request carries
 /// `Connection: upgrade` and an `Upgrade` header.
 pub fn extract_upgrade<B>(req: &mut http::Request<B>) -> Option<hyper::upgrade::OnUpgrade> {
@@ -116,20 +266,34 @@ const HOP_BY_HOP_HEADERS: [&str; 8] = [
 const DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 256;
 const DEFAULT_UPGRADE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_MAX_CONCURRENT_UPGRADES: usize = 1_024;
+const DEFAULT_MAX_CONCURRENT_STREAMS: usize = 1_024;
+
+#[derive(Clone)]
+struct CachedClients {
+    client: Client<hyper_rustls::HttpsConnector<HttpConnector>, ProxyBody>,
+    http1_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, ProxyBody>,
+}
 
 /// Pooled streaming HTTP/HTTPS client implementing [`UpstreamForwarder`].
 #[derive(Clone)]
 pub struct HyperForwarder {
     client: Client<hyper_rustls::HttpsConnector<HttpConnector>, ProxyBody>,
     http1_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, ProxyBody>,
+    default_connect_timeout: Duration,
+    pool_max_idle_per_host: usize,
+    client_cache: Arc<RwLock<HashMap<u64, CachedClients>>>,
     upstream_timeout: Duration,
     upgrade_idle_timeout: Duration,
     max_concurrent_upgrades: usize,
     upgrade_semaphore: Arc<Semaphore>,
+    max_concurrent_streams: usize,
+    stream_semaphore: Arc<Semaphore>,
     shutdown: Option<watch::Receiver<bool>>,
     request_duration: Histogram<f64>,
     upgrades_active: UpDownCounter<i64>,
     upgrade_duration: Histogram<f64>,
+    streams_active: UpDownCounter<i64>,
+    stream_duration: Histogram<f64>,
 }
 
 impl HyperForwarder {
@@ -215,17 +379,33 @@ impl HyperForwarder {
             .with_unit("s")
             .with_description("Duration of upgraded L7 tunnel sessions.")
             .build();
+        let streams_active = meter
+            .i64_up_down_counter("gateway.streams.active")
+            .with_description("Number of currently active streaming HTTP responses.")
+            .build();
+        let stream_duration = meter
+            .f64_histogram("gateway.stream.duration")
+            .with_unit("s")
+            .with_description("Duration of streaming HTTP responses.")
+            .build();
         Ok(Self {
             client,
             http1_client,
+            default_connect_timeout: connect_timeout,
+            pool_max_idle_per_host,
+            client_cache: Arc::new(RwLock::new(HashMap::new())),
             upstream_timeout,
             upgrade_idle_timeout: DEFAULT_UPGRADE_IDLE_TIMEOUT,
             max_concurrent_upgrades: DEFAULT_MAX_CONCURRENT_UPGRADES,
             upgrade_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_UPGRADES)),
+            max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
+            stream_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_STREAMS)),
             shutdown: None,
             request_duration,
             upgrades_active,
             upgrade_duration,
+            streams_active,
+            stream_duration,
         })
     }
 
@@ -244,12 +424,95 @@ impl HyperForwarder {
         self
     }
 
+    /// Configures concurrency cap and graceful shutdown signal for streaming HTTP responses.
+    #[must_use]
+    pub fn with_stream_config(
+        mut self,
+        max_concurrent_streams: usize,
+        shutdown: watch::Receiver<bool>,
+    ) -> Self {
+        self.max_concurrent_streams = max_concurrent_streams;
+        self.stream_semaphore = Arc::new(Semaphore::new(max_concurrent_streams));
+        self.shutdown = Some(shutdown);
+        self
+    }
+
     /// Waits up to `timeout` for all active upgraded tunnels to finish closing.
     pub async fn drain_upgrades(&self, timeout: Duration) {
-        let Ok(permits) = u32::try_from(self.max_concurrent_upgrades) else {
-            return;
+        drain_semaphore(
+            &self.upgrade_semaphore,
+            self.max_concurrent_upgrades,
+            timeout,
+        )
+        .await;
+    }
+
+    /// Waits up to `timeout` for all active streaming HTTP responses to finish closing.
+    pub async fn drain_streams(&self, timeout: Duration) {
+        drain_semaphore(&self.stream_semaphore, self.max_concurrent_streams, timeout).await;
+    }
+
+    fn clients_for_connect(
+        &self,
+        connect_override_ms: Option<u64>,
+        is_upgrade: bool,
+    ) -> Result<Client<hyper_rustls::HttpsConnector<HttpConnector>, ProxyBody>, GatewayError> {
+        let pair = match connect_override_ms {
+            Some(ms) if Duration::from_millis(ms) != self.default_connect_timeout => {
+                if let Ok(guard) = self.client_cache.read()
+                    && let Some(cached) = guard.get(&ms)
+                {
+                    cached.clone()
+                } else {
+                    let duration = Duration::from_millis(ms);
+                    let built = CachedClients {
+                        client: build_http_client(duration, self.pool_max_idle_per_host, true)
+                            .map_err(|err| GatewayError::BadGateway(err.to_string()))?,
+                        http1_client: build_http_client(
+                            duration,
+                            self.pool_max_idle_per_host,
+                            false,
+                        )
+                        .map_err(|err| GatewayError::BadGateway(err.to_string()))?,
+                    };
+                    if let Ok(mut guard) = self.client_cache.write() {
+                        guard.entry(ms).or_insert(built).clone()
+                    } else {
+                        built
+                    }
+                }
+            }
+            _ => CachedClients {
+                client: self.client.clone(),
+                http1_client: self.http1_client.clone(),
+            },
         };
-        let _ = tokio::time::timeout(timeout, self.upgrade_semaphore.acquire_many(permits)).await;
+        Ok(if is_upgrade {
+            pair.http1_client
+        } else {
+            pair.client
+        })
+    }
+
+    fn acquire_stream_guard(&self, service: &str, rule: &str) -> Result<StreamGuard, GatewayError> {
+        let permit = self
+            .stream_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| GatewayError::ServiceUnavailable)?;
+        let attrs = [
+            KeyValue::new("service", service.to_owned()),
+            KeyValue::new("rule", rule.to_owned()),
+        ];
+        self.streams_active.add(1, &attrs);
+        Ok(StreamGuard {
+            _permit: permit,
+            started: Instant::now(),
+            service: service.to_owned(),
+            rule: rule.to_owned(),
+            streams_active: self.streams_active.clone(),
+            stream_duration: self.stream_duration.clone(),
+        })
     }
 
     fn record_metric(
@@ -416,18 +679,27 @@ impl UpstreamForwarder<ForwardBody> for HyperForwarder {
         };
         *outbound.headers_mut() = headers;
 
-        let client = if is_authorized_upgrade {
-            &self.http1_client
-        } else {
-            &self.client
+        let request_timeout = request
+            .timeouts
+            .request
+            .map_or(self.upstream_timeout, Duration::from_millis);
+        let idle_timeout = request
+            .timeouts
+            .idle
+            .map_or(self.upgrade_idle_timeout, Duration::from_millis);
+
+        let client = match self.clients_for_connect(request.timeouts.connect, is_authorized_upgrade)
+        {
+            Ok(client) => client,
+            Err(err) => {
+                call_guard.finish(Outcome::Failed(Some("invalid_request")));
+                return Err(err);
+            }
         };
 
         let mut response =
-            match tokio::time::timeout(self.upstream_timeout, client.request(outbound)).await {
-                Ok(Ok(resp)) => {
-                    call_guard.finish(Outcome::Succeeded);
-                    resp
-                }
+            match tokio::time::timeout(request_timeout, client.request(outbound)).await {
+                Ok(Ok(resp)) => resp,
                 Ok(Err(err)) => {
                     let code = if err.is_connect() {
                         "connect"
@@ -446,6 +718,7 @@ impl UpstreamForwarder<ForwardBody> for HyperForwarder {
         let status = response.status();
         let is_101_upgrade = is_authorized_upgrade && status == StatusCode::SWITCHING_PROTOCOLS;
         if is_extended_connect && status.is_success() && !is_101_upgrade {
+            call_guard.finish(Outcome::Failed(Some("upstream_io")));
             return Err(GatewayError::BadGateway(
                 "upstream returned 2xx instead of 101 Switching Protocols for extended connect"
                     .into(),
@@ -454,10 +727,24 @@ impl UpstreamForwarder<ForwardBody> for HyperForwarder {
         if is_101_upgrade
             && !is_authorized_upgrade_response(response.headers(), &request.allowed_upgrades)
         {
+            call_guard.finish(Outcome::Failed(Some("upgrade_forbidden")));
             return Err(GatewayError::BadGateway(
                 "upstream 101 response negotiated disallowed upgrade protocol".into(),
             ));
         }
+
+        let stream_guard = if !is_101_upgrade && is_streaming_response(&response) {
+            match self.acquire_stream_guard(&request.service_name, &request.rule_name) {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    call_guard.finish(Outcome::Failed(Some("stream_shed")));
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        call_guard.finish(Outcome::Succeeded);
 
         let resp_policy = if is_101_upgrade {
             HopByHopPolicy::PreserveUpgrade
@@ -475,6 +762,8 @@ impl UpstreamForwarder<ForwardBody> for HyperForwarder {
                 client_upgrade,
                 upstream_upgrade,
                 permit,
+                request_timeout,
+                idle_timeout,
             );
             let empty = Empty::<Bytes>::new()
                 .map_err(|never| match never {})
@@ -496,10 +785,13 @@ impl UpstreamForwarder<ForwardBody> for HyperForwarder {
             });
         }
 
-        let resp_body = response
-            .into_body()
-            .map_err(|err| Box::new(err) as BodyError)
-            .boxed_unsync();
+        let resp_body = IdleTimeoutBody::new(
+            response.into_body(),
+            idle_timeout,
+            self.shutdown.clone(),
+            stream_guard,
+        )
+        .boxed_unsync();
 
         Ok(UpstreamResponse {
             status: status.as_u16(),
@@ -541,6 +833,10 @@ impl UpstreamForwarder<ProxyBody> for HyperForwarder {
 }
 
 impl HyperForwarder {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "tunnel spawner receives per-request timeout overrides and telemetry handles"
+    )]
     fn spawn_upgrade_tunnel(
         &self,
         service: String,
@@ -548,9 +844,9 @@ impl HyperForwarder {
         client_upgrade: hyper::upgrade::OnUpgrade,
         upstream_upgrade: hyper::upgrade::OnUpgrade,
         permit: OwnedSemaphorePermit,
+        handshake_timeout: Duration,
+        idle_timeout: Duration,
     ) {
-        let handshake_timeout = self.upstream_timeout;
-        let idle_timeout = self.upgrade_idle_timeout;
         let shutdown = self.shutdown.clone();
         let upgrades_active = self.upgrades_active.clone();
         let upgrade_duration = self.upgrade_duration.clone();
@@ -618,6 +914,13 @@ impl HyperForwarder {
             }
         });
     }
+}
+
+async fn drain_semaphore(semaphore: &Semaphore, max_permits: usize, timeout: Duration) {
+    let Ok(permits) = u32::try_from(max_permits) else {
+        return;
+    };
+    let _ = tokio::time::timeout(timeout, semaphore.acquire_many(permits)).await;
 }
 
 async fn write_with_idle_and_shutdown<W>(
@@ -1993,5 +2296,173 @@ mod tests {
 
         let _ = stop_tx.send(true);
         forwarder.drain_upgrades(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_body_forwards_size_hint_and_resets_on_chunk() {
+        use http_body::Body as _;
+
+        struct TestChannelBody(tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>);
+        impl http_body::Body for TestChannelBody {
+            type Data = Bytes;
+            type Error = std::io::Error;
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+                match self.0.poll_recv(cx) {
+                    Poll::Ready(Some(res)) => Poll::Ready(Some(res.map(http_body::Frame::data))),
+                    Poll::Ready(None) => Poll::Ready(None),
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+        let inner = TestChannelBody(rx);
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let mut body = IdleTimeoutBody::new(inner, Duration::from_millis(80), Some(stop_rx), None);
+        assert_eq!(body.size_hint().lower(), 0);
+        assert!(!body.is_end_stream());
+
+        // Send chunks spaced 50ms apart (total 100ms > 80ms idle, each gap < 80ms).
+        tokio::spawn(async move {
+            let _ = tx.send(Ok(Bytes::from_static(b"one"))).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = tx.send(Ok(Bytes::from_static(b"two"))).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let _ = tx.send(Ok(Bytes::from_static(b"three"))).await;
+        });
+
+        let f1 = body.frame().await.unwrap().unwrap();
+        assert_eq!(f1.into_data().unwrap(), Bytes::from_static(b"one"));
+        let f2 = body.frame().await.unwrap().unwrap();
+        assert_eq!(f2.into_data().unwrap(), Bytes::from_static(b"two"));
+
+        // Third chunk arrives after 150ms > 80ms idle, so IdleTimeoutBody must error.
+        let err = body.frame().await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("idle timeout"));
+    }
+
+    #[test]
+    fn clients_for_connect_caches_per_service_connect_timeout() {
+        let forwarder =
+            HyperForwarder::new(Duration::from_millis(2000), Duration::from_millis(15000)).unwrap();
+        // Default connect timeout does not allocate in cache.
+        assert!(forwarder.clients_for_connect(None, false).is_ok());
+        assert!(forwarder.clients_for_connect(Some(2000), false).is_ok());
+        assert_eq!(forwarder.client_cache.read().unwrap().len(), 0);
+
+        // Distinct connect timeout populates cache and reuses it on subsequent calls.
+        assert!(forwarder.clients_for_connect(Some(500), false).is_ok());
+        assert!(forwarder.clients_for_connect(Some(500), true).is_ok());
+        assert_eq!(forwarder.client_cache.read().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn records_stream_metrics_and_stream_shed_on_exhaustion() {
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::error::OTelSdkResult;
+        use opentelemetry_sdk::metrics::MetricResult;
+        use opentelemetry_sdk::metrics::data::{Histogram, ResourceMetrics, Sum};
+        use opentelemetry_sdk::metrics::reader::MetricReader;
+        use opentelemetry_sdk::metrics::{ManualReader, SdkMeterProvider};
+
+        #[derive(Clone, Debug)]
+        struct SharedReader(Arc<ManualReader>);
+
+        impl MetricReader for SharedReader {
+            fn register_pipeline(
+                &self,
+                pipeline: std::sync::Weak<opentelemetry_sdk::metrics::Pipeline>,
+            ) {
+                self.0.register_pipeline(pipeline);
+            }
+            fn collect(&self, rm: &mut ResourceMetrics) -> MetricResult<()> {
+                self.0.collect(rm)
+            }
+            fn force_flush(&self) -> OTelSdkResult {
+                self.0.force_flush()
+            }
+            fn shutdown(&self) -> OTelSdkResult {
+                self.0.shutdown()
+            }
+            fn temporality(
+                &self,
+                kind: opentelemetry_sdk::metrics::InstrumentKind,
+            ) -> opentelemetry_sdk::metrics::Temporality {
+                self.0.temporality(kind)
+            }
+        }
+
+        let reader = SharedReader(Arc::new(ManualReader::builder().build()));
+        let meter_provider = SdkMeterProvider::builder()
+            .with_reader(reader.clone())
+            .build();
+        let meter = meter_provider.meter("portal-test");
+        let (_tx, rx) = watch::channel(false);
+        let forwarder =
+            HyperForwarder::with_meter(&meter, Duration::from_secs(1), Duration::from_secs(2))
+                .unwrap()
+                .with_stream_config(1, rx);
+
+        // Acquire one stream guard -> active = 1; second attempt sheds.
+        let guard = forwarder
+            .acquire_stream_guard("sse-svc", "sse-rule")
+            .unwrap();
+        assert!(matches!(
+            forwarder.acquire_stream_guard("sse-svc", "sse-rule"),
+            Err(GatewayError::ServiceUnavailable)
+        ));
+        // Also record a stream_shed outcome via ClientCallGuard.
+        let shed_guard = ClientCallGuard {
+            forwarder: &forwarder,
+            started: Instant::now(),
+            service: "sse-svc".into(),
+            rule: "sse-rule".into(),
+            method: "GET",
+            span: tracing::Span::none(),
+            finished: false,
+        };
+        shed_guard.finish(Outcome::Failed(Some("stream_shed")));
+
+        drop(guard);
+
+        let mut rm = ResourceMetrics {
+            resource: opentelemetry_sdk::Resource::builder_empty().build(),
+            scope_metrics: Vec::new(),
+        };
+        reader.collect(&mut rm).unwrap();
+        let mut active_val = None;
+        let mut duration_count = 0_u64;
+        let mut saw_stream_shed = false;
+
+        for scope in &rm.scope_metrics {
+            for metric in &scope.metrics {
+                if metric.name == "gateway.streams.active"
+                    && let Some(sum) = metric.data.as_any().downcast_ref::<Sum<i64>>()
+                {
+                    active_val = sum.data_points.first().map(|dp| dp.value);
+                } else if metric.name == "gateway.stream.duration"
+                    && let Some(hist) = metric.data.as_any().downcast_ref::<Histogram<f64>>()
+                {
+                    duration_count = hist.data_points.iter().map(|dp| dp.count).sum();
+                } else if metric.name == "http.client.request.duration"
+                    && let Some(hist) = metric.data.as_any().downcast_ref::<Histogram<f64>>()
+                {
+                    for dp in &hist.data_points {
+                        if dp.attributes.iter().any(|kv| {
+                            kv.key.as_str() == "error.type" && kv.value.as_str() == "stream_shed"
+                        }) {
+                            saw_stream_shed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        assert_eq!(active_val, Some(0));
+        assert_eq!(duration_count, 1);
+        assert!(saw_stream_shed);
     }
 }

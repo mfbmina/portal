@@ -92,7 +92,8 @@ async fn boot(cfg: ApiConfig) -> Result<(), Error> {
         cfg.gateway.timeouts.idle(),
         cfg.gateway.max_concurrent_upgrades,
         stop_rx.clone(),
-    );
+    )
+    .with_stream_config(cfg.gateway.max_concurrent_streams, stop_rx.clone());
     let tunnel_forwarder = forwarder.clone();
     let gateway = Arc::new(GatewayService::new(
         Arc::clone(&routing_table),
@@ -121,7 +122,7 @@ async fn boot(cfg: ApiConfig) -> Result<(), Error> {
     let outer_request_timeout = routing_table.max_rule_request_timeout_ms().map_or_else(
         || cfg.gateway.timeouts.request(),
         |ms| std::time::Duration::from_millis(ms.max(cfg.gateway.timeouts.request)),
-    );
+    ) + std::time::Duration::from_millis(250);
     let app = routes::router_with_telemetry(
         gateway,
         readiness,
@@ -143,6 +144,9 @@ async fn boot(cfg: ApiConfig) -> Result<(), Error> {
     let _ = stop_tx.send(true);
     tunnel_forwarder
         .drain_upgrades(std::time::Duration::from_secs(2))
+        .await;
+    tunnel_forwarder
+        .drain_streams(std::time::Duration::from_secs(2))
         .await;
     let _ = evaluator.await;
 
