@@ -1,0 +1,20 @@
+services:
+  - name: echo
+    url: http://upstream:8080
+  - name: slow
+    url: http://slow-upstream:8081
+
+rules:
+  - name: echo
+    paths:
+      - exact: "/echo"
+    methods:
+      - GET
+      - POST
+    service: echo
+  - name: slow
+    paths:
+      - exact: "/slow"
+    methods:
+      - GET
+    service: slow
