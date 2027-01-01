@@ -21,7 +21,7 @@ use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Histogram, Meter, UpDownCounter};
 use opentelemetry::propagation::Injector;
 use portal_core::gateway::model::{
-    GatewayError, HttpMethod, UpgradeProtocol, UpstreamRequest, UpstreamResponse,
+    GatewayError, HttpMethod, UpgradeProtocol, UpstreamRequest, UpstreamResponse, UpstreamTransport,
 };
 use portal_core::gateway::ports::UpstreamForwarder;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -272,6 +272,40 @@ const DEFAULT_MAX_CONCURRENT_STREAMS: usize = 1_024;
 struct CachedClients {
     client: Client<hyper_rustls::HttpsConnector<HttpConnector>, ProxyBody>,
     http1_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, ProxyBody>,
+    h2c_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, ProxyBody>,
+    h2_tls_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, ProxyBody>,
+}
+
+impl CachedClients {
+    fn build(
+        connect_timeout: Duration,
+        pool_max_idle_per_host: usize,
+    ) -> Result<Self, AdapterError> {
+        Ok(Self {
+            client: build_http_client(
+                connect_timeout,
+                pool_max_idle_per_host,
+                HttpVersionMode::Auto,
+            )?,
+            // HTTP/1.1-only connector for `101 Switching Protocols` upgrades so `https://`
+            // upstreams never negotiate ALPN `h2` when an HTTP/1.1 upgrade is requested.
+            http1_client: build_http_client(
+                connect_timeout,
+                pool_max_idle_per_host,
+                HttpVersionMode::Http1Only,
+            )?,
+            h2c_client: build_http_client(
+                connect_timeout,
+                pool_max_idle_per_host,
+                HttpVersionMode::Http2CleartextOnly,
+            )?,
+            h2_tls_client: build_http_client(
+                connect_timeout,
+                pool_max_idle_per_host,
+                HttpVersionMode::Http2TlsOnly,
+            )?,
+        })
+    }
 }
 
 /// Pooled streaming HTTP/HTTPS client implementing [`UpstreamForwarder`].
@@ -279,6 +313,8 @@ struct CachedClients {
 pub struct HyperForwarder {
     client: Client<hyper_rustls::HttpsConnector<HttpConnector>, ProxyBody>,
     http1_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, ProxyBody>,
+    h2c_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, ProxyBody>,
+    h2_tls_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, ProxyBody>,
     default_connect_timeout: Duration,
     pool_max_idle_per_host: usize,
     client_cache: Arc<RwLock<HashMap<u64, CachedClients>>>,
@@ -361,10 +397,11 @@ impl HyperForwarder {
         upstream_timeout: Duration,
         pool_max_idle_per_host: usize,
     ) -> Result<Self, AdapterError> {
-        let client = build_http_client(connect_timeout, pool_max_idle_per_host, true)?;
-        // HTTP/1.1-only connector for `101 Switching Protocols` upgrades so `https://`
-        // upstreams never negotiate ALPN `h2` when an HTTP/1.1 upgrade is requested.
-        let http1_client = build_http_client(connect_timeout, pool_max_idle_per_host, false)?;
+        let defaults = CachedClients::build(connect_timeout, pool_max_idle_per_host)?;
+        let client = defaults.client;
+        let http1_client = defaults.http1_client;
+        let h2c_client = defaults.h2c_client;
+        let h2_tls_client = defaults.h2_tls_client;
         let request_duration = meter
             .f64_histogram("http.client.request.duration")
             .with_unit("s")
@@ -391,6 +428,8 @@ impl HyperForwarder {
         Ok(Self {
             client,
             http1_client,
+            h2c_client,
+            h2_tls_client,
             default_connect_timeout: connect_timeout,
             pool_max_idle_per_host,
             client_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -456,6 +495,7 @@ impl HyperForwarder {
         &self,
         connect_override_ms: Option<u64>,
         is_upgrade: bool,
+        transport: UpstreamTransport,
     ) -> Result<Client<hyper_rustls::HttpsConnector<HttpConnector>, ProxyBody>, GatewayError> {
         let pair = match connect_override_ms {
             Some(ms) if Duration::from_millis(ms) != self.default_connect_timeout => {
@@ -464,17 +504,11 @@ impl HyperForwarder {
                 {
                     cached.clone()
                 } else {
-                    let duration = Duration::from_millis(ms);
-                    let built = CachedClients {
-                        client: build_http_client(duration, self.pool_max_idle_per_host, true)
-                            .map_err(|err| GatewayError::BadGateway(err.to_string()))?,
-                        http1_client: build_http_client(
-                            duration,
-                            self.pool_max_idle_per_host,
-                            false,
-                        )
-                        .map_err(|err| GatewayError::BadGateway(err.to_string()))?,
-                    };
+                    let built = CachedClients::build(
+                        Duration::from_millis(ms),
+                        self.pool_max_idle_per_host,
+                    )
+                    .map_err(|err| GatewayError::BadGateway(err.to_string()))?;
                     if let Ok(mut guard) = self.client_cache.write() {
                         guard.entry(ms).or_insert(built).clone()
                     } else {
@@ -485,12 +519,17 @@ impl HyperForwarder {
             _ => CachedClients {
                 client: self.client.clone(),
                 http1_client: self.http1_client.clone(),
+                h2c_client: self.h2c_client.clone(),
+                h2_tls_client: self.h2_tls_client.clone(),
             },
         };
-        Ok(if is_upgrade {
-            pair.http1_client
-        } else {
-            pair.client
+        if is_upgrade {
+            return Ok(pair.http1_client);
+        }
+        Ok(match transport {
+            UpstreamTransport::HttpAuto => pair.client,
+            UpstreamTransport::H2c => pair.h2c_client,
+            UpstreamTransport::H2Tls => pair.h2_tls_client,
         })
     }
 
@@ -656,8 +695,11 @@ impl UpstreamForwarder<ForwardBody> for HyperForwarder {
             None
         };
 
+        let transport = request.upstream_base_url.transport();
         let header_policy = if is_authorized_upgrade {
             HopByHopPolicy::PreserveUpgrade
+        } else if matches!(transport, UpstreamTransport::H2c | UpstreamTransport::H2Tls) {
+            HopByHopPolicy::PreserveTeTrailers
         } else {
             HopByHopPolicy::StripAll
         };
@@ -688,8 +730,11 @@ impl UpstreamForwarder<ForwardBody> for HyperForwarder {
             .idle
             .map_or(self.upgrade_idle_timeout, Duration::from_millis);
 
-        let client = match self.clients_for_connect(request.timeouts.connect, is_authorized_upgrade)
-        {
+        let client = match self.clients_for_connect(
+            request.timeouts.connect,
+            is_authorized_upgrade,
+            transport,
+        ) {
             Ok(client) => client,
             Err(err) => {
                 call_guard.finish(Outcome::Failed(Some("invalid_request")));
@@ -1097,10 +1142,18 @@ fn is_authorized_upgrade_response(
     saw_upgrade
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpVersionMode {
+    Auto,
+    Http1Only,
+    Http2CleartextOnly,
+    Http2TlsOnly,
+}
+
 fn build_http_client(
     connect_timeout: Duration,
     pool_max_idle_per_host: usize,
-    enable_http2: bool,
+    mode: HttpVersionMode,
 ) -> Result<Client<hyper_rustls::HttpsConnector<HttpConnector>, ProxyBody>, AdapterError> {
     let mut http = HttpConnector::new();
     http.enforce_http(false);
@@ -1110,20 +1163,32 @@ fn build_http_client(
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let builder = HttpsConnectorBuilder::new()
         .with_provider_and_native_roots(provider)
-        .map_err(|err| AdapterError::Config(format!("failed to load native TLS roots: {err}")))?
-        .https_or_http()
-        .enable_http1();
-    let https = if enable_http2 {
-        builder.enable_http2().wrap_connector(http)
-    } else {
-        builder.wrap_connector(http)
+        .map_err(|err| AdapterError::Config(format!("failed to load native TLS roots: {err}")))?;
+    let https = match mode {
+        HttpVersionMode::Auto => builder
+            .https_or_http()
+            .enable_http1()
+            .enable_http2()
+            .wrap_connector(http),
+        HttpVersionMode::Http1Only => builder.https_or_http().enable_http1().wrap_connector(http),
+        HttpVersionMode::Http2CleartextOnly => {
+            builder.https_or_http().enable_http2().wrap_connector(http)
+        }
+        HttpVersionMode::Http2TlsOnly => builder.https_only().enable_http2().wrap_connector(http),
     };
 
-    Ok(Client::builder(TokioExecutor::new())
+    let mut client_builder = Client::builder(TokioExecutor::new());
+    client_builder
         .pool_timer(TokioTimer::new())
         .pool_idle_timeout(Duration::from_secs(30))
-        .pool_max_idle_per_host(pool_max_idle_per_host)
-        .build(https))
+        .pool_max_idle_per_host(pool_max_idle_per_host);
+    if matches!(
+        mode,
+        HttpVersionMode::Http2CleartextOnly | HttpVersionMode::Http2TlsOnly
+    ) {
+        client_builder.http2_only(true);
+    }
+    Ok(client_builder.build(https))
 }
 
 fn build_upstream_uri<B>(request: &UpstreamRequest<B>) -> Result<Uri, GatewayError> {
@@ -1175,6 +1240,7 @@ fn connection_header_tokens(headers: &[(String, String)]) -> Option<Vec<&str>> {
 enum HopByHopPolicy {
     StripAll,
     PreserveUpgrade,
+    PreserveTeTrailers,
 }
 
 fn is_hop_by_hop(name: &str, extra_tokens: Option<&[&str]>, policy: HopByHopPolicy) -> bool {
@@ -1182,6 +1248,9 @@ fn is_hop_by_hop(name: &str, extra_tokens: Option<&[&str]>, policy: HopByHopPoli
     if preserve_upgrade
         && (name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("upgrade"))
     {
+        return false;
+    }
+    if policy == HopByHopPolicy::PreserveTeTrailers && name.eq_ignore_ascii_case("te") {
         return false;
     }
     HOP_BY_HOP_HEADERS
@@ -1210,6 +1279,12 @@ fn copy_sanitized_request_headers<B>(
             || name.eq_ignore_ascii_case("x-forwarded-proto")
             || is_hop_by_hop(name, extra_hop.as_deref(), policy)
         {
+            continue;
+        }
+        if policy == HopByHopPolicy::PreserveTeTrailers && name.eq_ignore_ascii_case("te") {
+            if value.eq_ignore_ascii_case("trailers") {
+                out.insert(http::header::TE, HeaderValue::from_static("trailers"));
+            }
             continue;
         }
         if name.eq_ignore_ascii_case("x-forwarded-for") {
@@ -2349,13 +2424,29 @@ mod tests {
         let forwarder =
             HyperForwarder::new(Duration::from_millis(2000), Duration::from_millis(15000)).unwrap();
         // Default connect timeout does not allocate in cache.
-        assert!(forwarder.clients_for_connect(None, false).is_ok());
-        assert!(forwarder.clients_for_connect(Some(2000), false).is_ok());
+        assert!(
+            forwarder
+                .clients_for_connect(None, false, UpstreamTransport::HttpAuto)
+                .is_ok()
+        );
+        assert!(
+            forwarder
+                .clients_for_connect(Some(2000), false, UpstreamTransport::H2c)
+                .is_ok()
+        );
         assert_eq!(forwarder.client_cache.read().unwrap().len(), 0);
 
         // Distinct connect timeout populates cache and reuses it on subsequent calls.
-        assert!(forwarder.clients_for_connect(Some(500), false).is_ok());
-        assert!(forwarder.clients_for_connect(Some(500), true).is_ok());
+        assert!(
+            forwarder
+                .clients_for_connect(Some(500), false, UpstreamTransport::HttpAuto)
+                .is_ok()
+        );
+        assert!(
+            forwarder
+                .clients_for_connect(Some(500), true, UpstreamTransport::H2Tls)
+                .is_ok()
+        );
         assert_eq!(forwarder.client_cache.read().unwrap().len(), 1);
     }
 

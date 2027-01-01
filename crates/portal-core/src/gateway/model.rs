@@ -195,16 +195,31 @@ impl MethodPattern {
     }
 }
 
-/// Validated upstream base URL (`http://` or `https://`).
+/// Wire transport protocol selected for an upstream service target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpstreamTransport {
+    /// Standard HTTP/1.1 or ALPN-negotiated HTTP/2 over TLS (`http://`, `https://`).
+    #[default]
+    HttpAuto,
+    /// Cleartext HTTP/2 with prior knowledge (`h2c://`, `grpc://`).
+    H2c,
+    /// Forced HTTP/2 over TLS (`grpcs://`).
+    H2Tls,
+}
+
+/// Validated upstream base URL (`http://`, `https://`, `h2c://`, `grpc://`, or `grpcs://`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamBaseUrl {
     raw: String,
     base_path: String,
+    transport: UpstreamTransport,
 }
 
 impl UpstreamBaseUrl {
-    /// Parses and validates an upstream `http://` or `https://` base URL.
+    /// Parses and validates an upstream base URL (`http://`, `https://`, `h2c://`, `grpc://`, `grpcs://`).
     ///
+    /// Normalizes `h2c://` and `grpc://` to `http://` wire origins with [`UpstreamTransport::H2c`],
+    /// and `grpcs://` to `https://` wire origins with [`UpstreamTransport::H2Tls`].
     /// Rejects embedded credentials (`@`), query strings (`?`), fragments (`#`),
     /// control characters, backslashes, and empty hosts.
     ///
@@ -213,14 +228,21 @@ impl UpstreamBaseUrl {
     /// Returns [`Error::Validation`] if the URL is invalid.
     pub fn parse(raw: &str) -> Result<Self, Error> {
         let trimmed = raw.trim();
-        let rest = trimmed
-            .strip_prefix("http://")
-            .or_else(|| trimmed.strip_prefix("https://"))
-            .ok_or_else(|| {
-                Error::Validation(format!(
-                    "service url {trimmed:?} must start with http:// or https://"
-                ))
-            })?;
+        let (transport, wire_scheme, rest) = if let Some(rest) = trimmed.strip_prefix("http://") {
+            (UpstreamTransport::HttpAuto, "http://", rest)
+        } else if let Some(rest) = trimmed.strip_prefix("https://") {
+            (UpstreamTransport::HttpAuto, "https://", rest)
+        } else if let Some(rest) = trimmed.strip_prefix("h2c://") {
+            (UpstreamTransport::H2c, "http://", rest)
+        } else if let Some(rest) = trimmed.strip_prefix("grpc://") {
+            (UpstreamTransport::H2c, "http://", rest)
+        } else if let Some(rest) = trimmed.strip_prefix("grpcs://") {
+            (UpstreamTransport::H2Tls, "https://", rest)
+        } else {
+            return Err(Error::Validation(format!(
+                "service url {trimmed:?} must start with http://, https://, h2c://, grpc://, or grpcs://"
+            )));
+        };
 
         if rest.contains('?')
             || rest.contains('#')
@@ -250,17 +272,25 @@ impl UpstreamBaseUrl {
         if !normalized_base.is_empty() {
             validate_literal_path(&normalized_base, "service url base path")?;
         }
-        let normalized_raw = trimmed.trim_end_matches('/').to_owned();
+        let normalized_rest = rest.trim_end_matches('/');
+        let normalized_raw = format!("{wire_scheme}{normalized_rest}");
         Ok(Self {
             raw: normalized_raw,
             base_path: normalized_base,
+            transport,
         })
     }
 
-    /// Returns the normalized base URL string without trailing slash.
+    /// Returns the normalized wire base URL string without trailing slash.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.raw
+    }
+
+    /// Returns the upstream wire transport selected by the URL scheme.
+    #[must_use]
+    pub const fn transport(&self) -> UpstreamTransport {
+        self.transport
     }
 
     /// Joins `outbound_path` (which starts with `/`) onto any configured base path.
@@ -707,4 +737,27 @@ fn is_unsafe_path(path: &str) -> bool {
     }
     path.split('/')
         .any(|seg| matches!(seg.split(';').next(), Some("..")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_base_url_parses_h2c_grpc_and_grpcs_transports() {
+        let h2c = UpstreamBaseUrl::parse("h2c://127.0.0.1:50051/").unwrap();
+        assert_eq!(h2c.transport(), UpstreamTransport::H2c);
+        assert_eq!(h2c.as_str(), "http://127.0.0.1:50051");
+
+        let grpc = UpstreamBaseUrl::parse("grpc://svc.local:50051/v1/").unwrap();
+        assert_eq!(grpc.transport(), UpstreamTransport::H2c);
+        assert_eq!(grpc.as_str(), "http://svc.local:50051/v1");
+
+        let grpcs = UpstreamBaseUrl::parse("grpcs://svc.local:443").unwrap();
+        assert_eq!(grpcs.transport(), UpstreamTransport::H2Tls);
+        assert_eq!(grpcs.as_str(), "https://svc.local:443");
+
+        let http = UpstreamBaseUrl::parse("http://svc.local:8080").unwrap();
+        assert_eq!(http.transport(), UpstreamTransport::HttpAuto);
+    }
 }

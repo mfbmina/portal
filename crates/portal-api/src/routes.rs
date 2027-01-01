@@ -79,7 +79,8 @@ pub fn router_with_telemetry<D: GatewayDeps<ForwardBody> + 'static>(
         .layer(TimeoutLayer::with_status_code(
             StatusCode::GATEWAY_TIMEOUT,
             request_timeout,
-        ));
+        ))
+        .layer(axum::middleware::from_fn(map_grpc_outer_errors));
 
     api.merge(portal_runtime::probes::router(readiness))
         .layer(telemetry)
@@ -144,6 +145,7 @@ async fn proxy_request<D: GatewayDeps<ForwardBody> + 'static>(
                 .map(axum::http::uri::Authority::as_str)
         })
         .map(str::to_owned);
+    let is_grpc = is_grpc_request(&parts.headers);
     let mut headers = Vec::with_capacity(parts.headers.len());
     for (k, v) in &parts.headers {
         if let Ok(s) = v.to_str() {
@@ -170,6 +172,7 @@ async fn proxy_request<D: GatewayDeps<ForwardBody> + 'static>(
     let outcome = gateway.forward_request_with_rule(incoming).await;
     let mut resp = match outcome.result {
         Ok(upstream) => build_client_response(upstream),
+        Err(err) if is_grpc => map_grpc_gateway_error(err),
         Err(err) => map_gateway_error(err),
     };
     if let Some(rule_name) = outcome.rule_name {
@@ -209,6 +212,72 @@ fn build_client_response(
         }
     }
     response
+}
+
+const GRPC_PLUS_PREFIX: &str = "application/grpc+";
+
+fn is_grpc_request(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let media_type = ct.split(';').next().unwrap_or("").trim();
+            media_type.eq_ignore_ascii_case("application/grpc")
+                || media_type
+                    .get(..GRPC_PLUS_PREFIX.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(GRPC_PLUS_PREFIX))
+        })
+}
+
+async fn map_grpc_outer_errors(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let is_grpc = is_grpc_request(req.headers());
+    let resp = next.run(req).await;
+    if !is_grpc {
+        return resp;
+    }
+    match resp.status() {
+        StatusCode::SERVICE_UNAVAILABLE if !resp.headers().contains_key("grpc-status") => {
+            map_grpc_gateway_error(GatewayError::ServiceUnavailable)
+        }
+        StatusCode::GATEWAY_TIMEOUT if !resp.headers().contains_key("grpc-status") => {
+            map_grpc_gateway_error(GatewayError::GatewayTimeout)
+        }
+        _ => resp,
+    }
+}
+
+fn map_grpc_gateway_error(err: GatewayError) -> Response {
+    let (grpc_status, grpc_message, error_cause) = match err {
+        GatewayError::BadRequest => ("3", "bad request", None),
+        GatewayError::NotFound => ("12", "route not found", None),
+        GatewayError::MethodNotAllowed { .. } => ("12", "method not allowed", None),
+        GatewayError::BadGateway(cause) => ("14", "bad gateway", Some(cause)),
+        GatewayError::GatewayTimeout => {
+            ("4", "gateway timeout", Some("upstream_timeout".to_owned()))
+        }
+        GatewayError::ServiceUnavailable => (
+            "14",
+            "service unavailable",
+            Some("concurrency_limit".to_owned()),
+        ),
+    };
+    let mut resp = (
+        StatusCode::OK,
+        [
+            (axum::http::header::CONTENT_TYPE, "application/grpc"),
+            (HeaderName::from_static("grpc-status"), grpc_status),
+            (HeaderName::from_static("grpc-message"), grpc_message),
+        ],
+        Body::empty(),
+    )
+        .into_response();
+    if let Some(cause) = error_cause {
+        resp.extensions_mut().insert(ErrorCause(cause));
+    }
+    resp
 }
 
 fn map_gateway_error(err: GatewayError) -> Response {

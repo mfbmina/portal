@@ -23,10 +23,10 @@ This document is the canonical specification for the YAML schema, validation rul
 ```yaml
 services:
   - name: <string>        # required, non-empty, unique
-    url: <string>         # required unless `targets` is set; http:// or https:// base URL
+    url: <string>         # required unless `targets` is set; http://, https://, h2c://, grpc://, or grpcs://
     balancer: <string>    # optional, default: round_robin (round_robin | least_requests | random)
     targets:              # required unless `url` is set; non-empty list of weighted targets
-      - url: <string>     # required, http:// or https:// base URL
+      - url: <string>     # required, http://, https://, h2c://, grpc://, or grpcs://
         weight: <u32>     # optional, default: 100 (1..=65535)
     upgrades: [<string>]  # optional, defaults to [] (e.g. ["websocket"])
     timeouts:             # optional, all values in milliseconds
