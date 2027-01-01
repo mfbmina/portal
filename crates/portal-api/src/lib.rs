@@ -74,6 +74,8 @@ async fn load_routing_table(path: &str) -> Result<Arc<RoutingTable>, Error> {
 
 async fn boot(cfg: ApiConfig) -> Result<(), Error> {
     let routing_table = load_routing_table(&cfg.gateway.config_path).await?;
+    routing_table
+        .validate_timeouts_against(cfg.gateway.timeouts.connect, cfg.gateway.timeouts.request)?;
     tracing::info!(
         routes = routing_table.route_count(),
         path = %cfg.gateway.config_path,
@@ -82,17 +84,20 @@ async fn boot(cfg: ApiConfig) -> Result<(), Error> {
 
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let forwarder = HyperForwarder::with_pool_max_idle_per_host(
-        cfg.gateway.upstream_connect_timeout(),
-        cfg.gateway.upstream_timeout(),
+        cfg.gateway.timeouts.connect(),
+        cfg.gateway.timeouts.request(),
         cfg.gateway.upstream_pool_max_idle_per_host,
     )?
     .with_upgrade_config(
-        cfg.gateway.upgrade_idle_timeout(),
+        cfg.gateway.timeouts.idle(),
         cfg.gateway.max_concurrent_upgrades,
         stop_rx.clone(),
     );
     let tunnel_forwarder = forwarder.clone();
-    let gateway = Arc::new(GatewayService::new(routing_table, ApiDeps { forwarder }));
+    let gateway = Arc::new(GatewayService::new(
+        Arc::clone(&routing_table),
+        ApiDeps { forwarder },
+    ));
 
     // DB-less gateway readiness (ADR-0004): upstream services are deliberately
     // excluded from `/readyz` so one unhealthy backend never removes the entire
@@ -113,11 +118,15 @@ async fn boot(cfg: ApiConfig) -> Result<(), Error> {
     } else {
         portal_runtime::http_telemetry::HttpTelemetryLayer::disabled()
     };
+    let outer_request_timeout = routing_table.max_rule_request_timeout_ms().map_or_else(
+        || cfg.gateway.timeouts.request(),
+        |ms| std::time::Duration::from_millis(ms.max(cfg.gateway.timeouts.request)),
+    );
     let app = routes::router_with_telemetry(
         gateway,
         readiness,
         cfg.gateway.max_concurrent_requests,
-        cfg.gateway.request_timeout(),
+        outer_request_timeout,
         telemetry,
     );
     let shutdown_tx = stop_tx.clone();

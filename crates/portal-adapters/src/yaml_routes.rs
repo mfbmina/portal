@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use portal_core::Error;
 use portal_core::gateway::model::{
     GatewayConfig, HeaderValuePattern, HostPattern, MethodPattern, PathPattern, RoutingRule,
-    ServiceTarget, TargetOverride, UpgradeProtocol, UpstreamBaseUrl,
+    RuleTimeouts, ServiceTarget, ServiceTimeouts, TargetOverride, UpgradeProtocol, UpstreamBaseUrl,
 };
 use portal_core::gateway::normalize_rule_headers;
 use portal_core::gateway::ports::RouteConfigSource;
@@ -27,6 +27,19 @@ struct RawServiceYaml {
     url: String,
     #[serde(default)]
     upgrades: Vec<String>,
+    #[serde(default)]
+    timeouts: Option<RawServiceTimeoutsYaml>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawServiceTimeoutsYaml {
+    #[serde(default)]
+    connect: Option<u64>,
+    #[serde(default)]
+    request: Option<u64>,
+    #[serde(default)]
+    idle: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,6 +68,17 @@ struct RawRuleYaml {
     target: Option<RawTargetYaml>,
     #[serde(default)]
     upgrades: Option<Vec<String>>,
+    #[serde(default)]
+    timeouts: Option<RawRuleTimeoutsYaml>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRuleTimeoutsYaml {
+    #[serde(default)]
+    request: Option<u64>,
+    #[serde(default)]
+    idle: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -103,10 +127,18 @@ impl YamlRouteConfigSource {
                     .iter()
                     .map(|u| UpgradeProtocol::parse(u))
                     .collect::<Result<Vec<_>, Error>>()?;
+                let timeouts =
+                    svc.timeouts
+                        .map_or_else(ServiceTimeouts::default, |t| ServiceTimeouts {
+                            connect: t.connect,
+                            request: t.request,
+                            idle: t.idle,
+                        });
                 Ok(ServiceTarget {
                     name: svc.name,
                     url: UpstreamBaseUrl::parse(&svc.url)?,
                     upgrades,
+                    timeouts,
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
@@ -195,6 +227,13 @@ fn convert_rule(raw: RawRuleYaml) -> Result<RoutingRule, Error> {
         })
         .transpose()?;
 
+    let timeouts = raw
+        .timeouts
+        .map_or_else(RuleTimeouts::default, |t| RuleTimeouts {
+            request: t.request,
+            idle: t.idle,
+        });
+
     Ok(RoutingRule {
         name: raw.name,
         priority,
@@ -205,6 +244,7 @@ fn convert_rule(raw: RawRuleYaml) -> Result<RoutingRule, Error> {
         service: raw.service,
         target,
         upgrades,
+        timeouts,
     })
 }
 
@@ -538,5 +578,59 @@ rules:
             let err = YamlRouteConfigSource::parse_str(&yaml).unwrap_err();
             assert!(matches!(err, Error::Validation(_)));
         }
+    }
+
+    #[test]
+    fn parses_optional_service_and_rule_timeouts_and_rejects_invalid() {
+        let yaml = r#"
+services:
+  - name: llm
+    url: https://api.example.com
+    timeouts:
+      connect: 2000
+      request: 15000
+      idle: 30000
+rules:
+  - name: inherit
+    paths: [{ exact: /chat }]
+    service: llm
+  - name: override
+    paths: [{ exact: /batch }]
+    timeouts:
+      request: 60000
+      idle: 120000
+    service: llm
+"#;
+        let cfg = YamlRouteConfigSource::parse_str(yaml).unwrap();
+        let table = RoutingTable::compile(cfg).unwrap();
+
+        let hit1 = table
+            .match_request("/chat", HttpMethod::Get, None, &[])
+            .unwrap();
+        assert_eq!(hit1.timeouts.connect, Some(2000));
+        assert_eq!(hit1.timeouts.request, Some(15000));
+        assert_eq!(hit1.timeouts.idle, Some(30000));
+
+        let hit2 = table
+            .match_request("/batch", HttpMethod::Get, None, &[])
+            .unwrap();
+        assert_eq!(hit2.timeouts.connect, Some(2000));
+        assert_eq!(hit2.timeouts.request, Some(60000));
+        assert_eq!(hit2.timeouts.idle, Some(120000));
+
+        let bad_field = r#"
+services:
+  - name: llm
+    url: https://api.example.com
+rules:
+  - name: bad
+    timeouts:
+      connect: 1000
+    service: llm
+"#;
+        assert!(matches!(
+            YamlRouteConfigSource::parse_str(bad_field),
+            Err(Error::Validation(_))
+        ));
     }
 }

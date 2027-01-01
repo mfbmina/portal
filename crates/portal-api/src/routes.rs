@@ -321,6 +321,7 @@ mod tests {
                     name: "users".into(),
                     url: UpstreamBaseUrl::parse("http://127.0.0.1:9001").unwrap(),
                     upgrades: vec![],
+                    timeouts: portal_core::gateway::model::ServiceTimeouts::default(),
                 }],
                 rules: vec![RoutingRule {
                     name: "users-get".into(),
@@ -332,6 +333,7 @@ mod tests {
                     service: "users".into(),
                     target: TargetOverride::default(),
                     upgrades: None,
+                    timeouts: portal_core::gateway::model::RuleTimeouts::default(),
                 }],
             })
             .unwrap(),
@@ -456,6 +458,7 @@ mod tests {
                     name: "users".into(),
                     url: UpstreamBaseUrl::parse("http://127.0.0.1:9001").unwrap(),
                     upgrades: vec![],
+                    timeouts: portal_core::gateway::model::ServiceTimeouts::default(),
                 }],
                 rules: vec![RoutingRule {
                     name: "google-users".into(),
@@ -467,6 +470,7 @@ mod tests {
                     service: "users".into(),
                     target: TargetOverride::default(),
                     upgrades: None,
+                    timeouts: portal_core::gateway::model::RuleTimeouts::default(),
                 }],
             })
             .unwrap(),

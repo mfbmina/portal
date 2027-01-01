@@ -283,6 +283,39 @@ pub struct ServiceTarget {
     pub url: UpstreamBaseUrl,
     /// Default HTTP upgrade protocols allowed for rules targeting this service.
     pub upgrades: Vec<UpgradeProtocol>,
+    /// Optional per-service timeout overrides in milliseconds (`connect`, `request`, `idle`).
+    pub timeouts: ServiceTimeouts,
+}
+
+/// Per-service timeout overrides in milliseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServiceTimeouts {
+    /// Upstream TCP/TLS connect timeout in milliseconds.
+    pub connect: Option<u64>,
+    /// Upstream response-header (TTFB) timeout in milliseconds.
+    pub request: Option<u64>,
+    /// Post-header stream/tunnel inactivity timeout in milliseconds.
+    pub idle: Option<u64>,
+}
+
+/// Per-rule timeout overrides in milliseconds (`None` inherits the target service).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuleTimeouts {
+    /// Upstream response-header (TTFB) timeout in milliseconds.
+    pub request: Option<u64>,
+    /// Post-header stream/tunnel inactivity timeout in milliseconds.
+    pub idle: Option<u64>,
+}
+
+/// Effective timeout overrides (in milliseconds) resolved for a matched rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResolvedTimeouts {
+    /// Upstream TCP/TLS connect timeout in milliseconds (`None` uses process default).
+    pub connect: Option<u64>,
+    /// Upstream response-header (TTFB) timeout in milliseconds (`None` uses process default).
+    pub request: Option<u64>,
+    /// Post-header stream/tunnel inactivity timeout in milliseconds (`None` uses process default).
+    pub idle: Option<u64>,
 }
 
 /// Supported HTTP upgrade protocols for L7 tunneling.
@@ -381,6 +414,8 @@ pub struct RoutingRule {
     pub target: TargetOverride,
     /// Optional per-rule upgrade protocol override (`None` inherits `service.upgrades`).
     pub upgrades: Option<Vec<UpgradeProtocol>>,
+    /// Optional per-rule timeout overrides in milliseconds (`None` inherits `service.timeouts`).
+    pub timeouts: RuleTimeouts,
 }
 
 /// Raw validated gateway configuration loaded from a [`RouteConfigSource`](super::ports::RouteConfigSource).
@@ -407,6 +442,8 @@ pub struct ResolvedTarget {
     pub upstream_path: String,
     /// Effective upgrade protocols authorized for this matched rule.
     pub allowed_upgrades: Vec<UpgradeProtocol>,
+    /// Effective timeout overrides (in milliseconds) for this matched rule.
+    pub timeouts: ResolvedTimeouts,
 }
 
 /// Typed match failure returned by [`RoutingTable::match_request`](super::RoutingTable::match_request).
@@ -473,6 +510,8 @@ pub struct UpstreamRequest<B> {
     pub allowed_upgrades: Vec<UpgradeProtocol>,
     /// Requested upgrade protocol from HTTP/2 Extended CONNECT (`:protocol`), if any.
     pub requested_upgrade: Option<UpgradeProtocol>,
+    /// Effective timeout overrides (in milliseconds) for this request.
+    pub timeouts: ResolvedTimeouts,
     /// Opaque streaming request body.
     pub body: B,
 }

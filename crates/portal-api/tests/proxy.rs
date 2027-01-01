@@ -158,6 +158,7 @@ rules:
                         .boxed_unsync(),
                     allowed_upgrades: vec![],
                     requested_upgrade: None,
+                    timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
                 })
                 .await
                 .unwrap();
@@ -231,6 +232,7 @@ rules:
                     .boxed_unsync(),
                 allowed_upgrades: vec![],
                 requested_upgrade: None,
+                timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
             })
             .await
             .unwrap()

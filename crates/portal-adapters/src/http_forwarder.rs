@@ -529,6 +529,7 @@ impl UpstreamForwarder<ProxyBody> for HyperForwarder {
             allowed_upgrades: request.allowed_upgrades,
             body: ForwardBody::new(request.body),
             requested_upgrade: None,
+            timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
         };
         let resp = <Self as UpstreamForwarder<ForwardBody>>::forward(self, forwarded).await?;
         Ok(UpstreamResponse {
@@ -1046,6 +1047,7 @@ mod tests {
                 body: text_body("payload"),
                 allowed_upgrades: vec![],
                 requested_upgrade: None,
+                timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
             })
             .await
             .unwrap();
@@ -1145,6 +1147,7 @@ mod tests {
                 body: empty_body(),
                 allowed_upgrades: vec![],
                 requested_upgrade: None,
+                timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
             })
             .instrument(parent_span)
             .await
@@ -1184,6 +1187,7 @@ mod tests {
                 body: empty_body(),
                 allowed_upgrades: vec![],
                 requested_upgrade: None,
+                timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
             })
             .await
             .unwrap_err();
@@ -1209,6 +1213,7 @@ mod tests {
                 body: empty_body(),
                 allowed_upgrades: vec![],
                 requested_upgrade: None,
+                timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
             })
             .await
             .unwrap_err();
@@ -1289,6 +1294,7 @@ mod tests {
                 body: empty_body(),
                 allowed_upgrades: vec![],
                 requested_upgrade: None,
+                timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
             })
             .await
             .unwrap();
@@ -1313,6 +1319,7 @@ mod tests {
                 body: empty_body(),
                 allowed_upgrades: vec![],
                 requested_upgrade: None,
+                timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
             })
             .await
             .unwrap_err();
@@ -1338,6 +1345,7 @@ mod tests {
                 body: empty_body(),
                 allowed_upgrades: vec![],
                 requested_upgrade: None,
+                timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
             })
             .await
             .unwrap_err();
@@ -1543,6 +1551,7 @@ mod tests {
                 allowed_upgrades: vec![UpgradeProtocol::WebSocket],
                 body: ForwardBody::with_upgrade(req.into_body(), on_upgrade),
                 requested_upgrade: None,
+                timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
             })
             .await
             .unwrap_err();
@@ -1675,6 +1684,7 @@ mod tests {
                                     on_upgrade,
                                 ),
                                 requested_upgrade: None,
+                                timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
                             })
                             .await
                             .unwrap();
@@ -1785,6 +1795,7 @@ mod tests {
                     allowed_upgrades: vec![UpgradeProtocol::WebSocket],
                     body: ForwardBody::with_upgrade(req.into_body(), on_upgrade),
                     requested_upgrade: None,
+                    timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
                 })
                 .await;
             if expected_err {
@@ -1862,6 +1873,7 @@ mod tests {
                 allowed_upgrades: vec![],
                 requested_upgrade: Some(UpgradeProtocol::WebSocket),
                 body: ForwardBody::with_upgrade(disallowed_req.into_body(), on_upgrade),
+                timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
             })
             .await
             .unwrap();
@@ -1898,6 +1910,7 @@ mod tests {
                 allowed_upgrades: vec![UpgradeProtocol::WebSocket],
                 requested_upgrade: Some(UpgradeProtocol::WebSocket),
                 body: ForwardBody::with_upgrade(ok_req.into_body(), ok_upgrade),
+                timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
             })
             .await
             .unwrap_err();
@@ -1939,6 +1952,7 @@ mod tests {
                                         .boxed_unsync(),
                                     on_upgrade,
                                 ),
+                                timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
                             })
                             .await
                             .unwrap();
