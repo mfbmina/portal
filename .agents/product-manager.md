@@ -28,11 +28,9 @@ gh project item-edit --project-id <pid> --id <item-id> --field-id <status-fid> -
 
 Two disciplines you protect:
 
-- **Zero `TODO` / `FIXME` in the source.** Deferred work is a tracked issue (when warranted), not a
-  comment. Nothing mechanical enforces this, so if you find a "we should really…" note in a diff,
-  flag it directly.
-- **Durable knowledge lives in the right doc.** Architectural *decisions* go in `docs/adr/` (ask
-  for the `architect` agent); operational traps go in `AGENTS.md`.
+- **Zero `TODO` / `FIXME` in the source.** Deferred work is a tracked issue (when warranted), not a comment. Nothing mechanical enforces this, so if you find a "we should really…" note in a diff, flag it directly.
+- **Durable knowledge lives in the right doc.** Architectural *decisions* go in `docs/adr/` (ask for the `architect` agent); operational traps go in `AGENTS.md`.
+- Every epic must update all relevant documentations: README.md, /docs, etc.
 
 ## No work without an epic or a task — intake
 
