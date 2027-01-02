@@ -397,6 +397,8 @@ pub struct ServiceTarget {
     pub upgrades: Vec<UpgradeProtocol>,
     /// Optional per-service timeout overrides in milliseconds (`connect`, `request`, `idle`).
     pub timeouts: ServiceTimeouts,
+    /// Enables gRPC-Web (`application/grpc-web*`) translation for this service.
+    pub grpc_web: bool,
 }
 
 /// Per-service timeout overrides in milliseconds.
@@ -440,6 +442,7 @@ impl ServiceTarget {
             targets: vec![ServiceEndpoint::with_default_weight(url)],
             upgrades: vec![],
             timeouts: ServiceTimeouts::default(),
+            grpc_web: false,
         }
     }
 }
@@ -542,6 +545,8 @@ pub struct RoutingRule {
     pub upgrades: Option<Vec<UpgradeProtocol>>,
     /// Optional per-rule timeout overrides in milliseconds (`None` inherits `service.timeouts`).
     pub timeouts: RuleTimeouts,
+    /// Optional per-rule gRPC-Web override (`None` inherits `service.grpc_web`).
+    pub grpc_web: Option<bool>,
 }
 
 /// Raw validated gateway configuration loaded from a [`RouteConfigSource`](super::ports::RouteConfigSource).
@@ -570,6 +575,8 @@ pub struct ResolvedTarget {
     pub allowed_upgrades: Vec<UpgradeProtocol>,
     /// Effective timeout overrides (in milliseconds) for this matched rule.
     pub timeouts: ResolvedTimeouts,
+    /// Whether gRPC-Web translation is enabled for this matched rule.
+    pub grpc_web: bool,
 }
 
 /// Typed match failure returned by [`RoutingTable::match_request`](super::RoutingTable::match_request).
@@ -638,6 +645,8 @@ pub struct UpstreamRequest<B> {
     pub requested_upgrade: Option<UpgradeProtocol>,
     /// Effective timeout overrides (in milliseconds) for this request.
     pub timeouts: ResolvedTimeouts,
+    /// Whether gRPC-Web translation is enabled for this request.
+    pub grpc_web: bool,
     /// Opaque streaming request body.
     pub body: B,
 }

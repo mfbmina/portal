@@ -159,6 +159,7 @@ rules:
                     allowed_upgrades: vec![],
                     requested_upgrade: None,
                     timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
+                    grpc_web: false,
                 })
                 .await
                 .unwrap();
@@ -233,6 +234,7 @@ rules:
                 allowed_upgrades: vec![],
                 requested_upgrade: None,
                 timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
+                grpc_web: false,
             })
             .await
             .unwrap()
@@ -413,6 +415,7 @@ async fn distributes_weighted_round_robin_and_avoids_slow_least_requests_upstrea
             allowed_upgrades: vec![],
             requested_upgrade: None,
             timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
+            grpc_web: false,
         })
         .await
         .unwrap()

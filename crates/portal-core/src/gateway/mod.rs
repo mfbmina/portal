@@ -55,6 +55,7 @@ struct CompiledRule {
     target: TargetOverride,
     allowed_upgrades: Vec<UpgradeProtocol>,
     timeouts: ResolvedTimeouts,
+    grpc_web: bool,
 }
 
 impl CompiledRule {
@@ -350,6 +351,7 @@ impl RoutingTable {
                     upstream_path: selected.url.join_path(&outbound_path),
                     allowed_upgrades: rule.allowed_upgrades.clone(),
                     timeouts: rule.timeouts,
+                    grpc_web: rule.grpc_web,
                 };
                 return Ok((resolved, selected.guard));
             }
@@ -586,6 +588,7 @@ fn compile_rule(
         target: rule.target,
         allowed_upgrades,
         timeouts,
+        grpc_web: rule.grpc_web.unwrap_or(indexed_service.grpc_web),
     })
 }
 
@@ -704,6 +707,7 @@ struct IndexedService {
     balancer: Arc<ServiceBalancer>,
     upgrades: Vec<UpgradeProtocol>,
     timeouts: ServiceTimeouts,
+    grpc_web: bool,
 }
 
 fn index_services(services: Vec<ServiceTarget>) -> Result<HashMap<String, IndexedService>, Error> {
@@ -740,6 +744,7 @@ fn index_services(services: Vec<ServiceTarget>) -> Result<HashMap<String, Indexe
             balancer: Arc::new(ServiceBalancer::new(svc.balancer, svc.targets)),
             upgrades: svc.upgrades,
             timeouts: svc.timeouts,
+            grpc_web: svc.grpc_web,
         };
         if map.insert(name.clone(), indexed).is_some() {
             return Err(Error::Validation(format!(
@@ -821,6 +826,7 @@ impl<D> GatewayService<D> {
             allowed_upgrades: resolved.allowed_upgrades,
             requested_upgrade: incoming.requested_upgrade,
             timeouts: resolved.timeouts,
+            grpc_web: resolved.grpc_web,
             body: incoming.body,
         };
 
@@ -863,6 +869,7 @@ mod tests {
             target,
             upgrades: None,
             timeouts: RuleTimeouts::default(),
+            grpc_web: None,
         }
     }
 
@@ -1160,6 +1167,7 @@ mod tests {
                 target: TargetOverride::default(),
                 upgrades: None,
                 timeouts: RuleTimeouts::default(),
+                grpc_web: None,
             }],
         );
 
@@ -1210,6 +1218,7 @@ mod tests {
                 target: TargetOverride::default(),
                 upgrades: None,
                 timeouts: RuleTimeouts::default(),
+                grpc_web: None,
             }],
         );
 
@@ -1267,6 +1276,7 @@ mod tests {
                 target: TargetOverride::default(),
                 upgrades: None,
                 timeouts: RuleTimeouts::default(),
+                grpc_web: None,
             }],
         );
 
@@ -1336,6 +1346,7 @@ mod tests {
                     target: TargetOverride::default(),
                     upgrades: None,
                     timeouts: RuleTimeouts::default(),
+                    grpc_web: None,
                 }],
             }),
             Err(Error::Validation(_))
@@ -1360,6 +1371,7 @@ mod tests {
                     target: TargetOverride::default(),
                     upgrades: None,
                     timeouts: RuleTimeouts::default(),
+                    grpc_web: None,
                 }],
             }),
             Err(Error::Validation(_))
@@ -1691,6 +1703,7 @@ mod tests {
                     target: TargetOverride::default(),
                     upgrades: None,
                     timeouts: RuleTimeouts::default(),
+                    grpc_web: None,
                 },
             ],
         );
@@ -1832,6 +1845,7 @@ mod tests {
                 target: TargetOverride::default(),
                 upgrades: None,
                 timeouts: RuleTimeouts::default(),
+                grpc_web: None,
             }],
         );
 
@@ -1884,6 +1898,7 @@ mod tests {
                 target: TargetOverride::from_raw(None, Some("/v2/orders/$2/for/$1")).unwrap(),
                 upgrades: None,
                 timeouts: RuleTimeouts::default(),
+                grpc_web: None,
             }],
         );
 
@@ -1909,6 +1924,7 @@ mod tests {
                     target: TargetOverride::default(),
                     upgrades: None,
                     timeouts: RuleTimeouts::default(),
+                    grpc_web: None,
                 }],
             });
             assert!(
@@ -1931,6 +1947,7 @@ mod tests {
             target: TargetOverride::default(),
             upgrades: None,
             timeouts: RuleTimeouts::default(),
+            grpc_web: None,
         };
         let exact_rule = RoutingRule {
             name: "exact-users-me".into(),
@@ -1943,6 +1960,7 @@ mod tests {
             target: TargetOverride::default(),
             upgrades: None,
             timeouts: RuleTimeouts::default(),
+            grpc_web: None,
         };
 
         let table = compile_single(
@@ -1976,6 +1994,7 @@ mod tests {
                     target: TargetOverride::default(),
                     upgrades: None,
                     timeouts: RuleTimeouts::default(),
+                    grpc_web: None,
                 }],
             });
             assert!(matches!(res, Err(Error::Validation(_))));
@@ -1995,6 +2014,7 @@ mod tests {
                 target: TargetOverride::from_raw(None, Some("/$1")).unwrap(),
                 upgrades: None,
                 timeouts: RuleTimeouts::default(),
+                grpc_web: None,
             }],
         );
         assert_eq!(
@@ -2029,6 +2049,7 @@ mod tests {
                     target: TargetOverride::default(),
                     upgrades: None,
                     timeouts: RuleTimeouts::default(),
+                    grpc_web: None,
                 },
                 RoutingRule {
                     name: "r2".into(),
@@ -2041,6 +2062,7 @@ mod tests {
                     target: TargetOverride::default(),
                     upgrades: None,
                     timeouts: RuleTimeouts::default(),
+                    grpc_web: None,
                 },
             ],
         );
@@ -2098,6 +2120,7 @@ mod tests {
                 target: TargetOverride::default(),
                 upgrades: None,
                 timeouts: RuleTimeouts::default(),
+                grpc_web: None,
             }],
         ));
 
@@ -2170,6 +2193,7 @@ mod tests {
                 target: TargetOverride::default(),
                 upgrades: None,
                 timeouts: RuleTimeouts::default(),
+                grpc_web: None,
             });
         }
         // Higher-priority regex override on /svc/42 for POST, plus a fallback wildcard.
@@ -2184,6 +2208,7 @@ mod tests {
             target: TargetOverride::default(),
             upgrades: None,
             timeouts: RuleTimeouts::default(),
+            grpc_web: None,
         });
         rules.push(RoutingRule {
             name: "fallback-get".to_owned(),
@@ -2196,6 +2221,7 @@ mod tests {
             target: TargetOverride::default(),
             upgrades: None,
             timeouts: RuleTimeouts::default(),
+            grpc_web: None,
         });
 
         let table = compile_single(
@@ -2275,6 +2301,7 @@ mod tests {
                 ],
                 upgrades: vec![],
                 timeouts: ServiceTimeouts::default(),
+                grpc_web: false,
             }],
             rules: vec![rule(
                 "all",
@@ -2298,6 +2325,7 @@ mod tests {
                 targets: vec![],
                 upgrades: vec![],
                 timeouts: ServiceTimeouts::default(),
+                grpc_web: false,
             }],
             rules: vec![],
         });
@@ -2325,9 +2353,67 @@ mod tests {
                 }],
                 upgrades: vec![],
                 timeouts: ServiceTimeouts::default(),
+                grpc_web: false,
             }],
             rules: vec![],
         });
         assert!(matches!(invalid_struct_weight, Err(Error::Validation(_))));
+    }
+
+    #[test]
+    fn resolves_rule_grpc_web_inheriting_and_overriding_service_default() {
+        let mut svc_enabled = sample_service("grpc-on", "h2c://127.0.0.1:50051");
+        svc_enabled.grpc_web = true;
+        let svc_disabled = sample_service("grpc-off", "h2c://127.0.0.1:50052");
+
+        let mut r_inherit = rule(
+            "inherit",
+            vec![PathPattern::Exact("/inherit".into())],
+            vec![],
+            "grpc-on",
+            TargetOverride::default(),
+        );
+        r_inherit.grpc_web = None;
+        let mut r_disable = rule(
+            "disable",
+            vec![PathPattern::Exact("/disable".into())],
+            vec![],
+            "grpc-on",
+            TargetOverride::default(),
+        );
+        r_disable.grpc_web = Some(false);
+        let mut r_enable = rule(
+            "enable",
+            vec![PathPattern::Exact("/enable".into())],
+            vec![],
+            "grpc-off",
+            TargetOverride::default(),
+        );
+        r_enable.grpc_web = Some(true);
+
+        let table = RoutingTable::compile(GatewayConfig {
+            services: vec![svc_enabled, svc_disabled],
+            rules: vec![r_inherit, r_disable, r_enable],
+        })
+        .unwrap();
+
+        assert!(
+            table
+                .match_request("/inherit", HttpMethod::Post, None, &[])
+                .unwrap()
+                .grpc_web
+        );
+        assert!(
+            !table
+                .match_request("/disable", HttpMethod::Post, None, &[])
+                .unwrap()
+                .grpc_web
+        );
+        assert!(
+            table
+                .match_request("/enable", HttpMethod::Post, None, &[])
+                .unwrap()
+                .grpc_web
+        );
     }
 }

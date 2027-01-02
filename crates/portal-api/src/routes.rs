@@ -401,6 +401,7 @@ mod tests {
                     target: TargetOverride::default(),
                     upgrades: None,
                     timeouts: portal_core::gateway::model::RuleTimeouts::default(),
+                    grpc_web: None,
                 }],
             })
             .unwrap(),
@@ -536,6 +537,7 @@ mod tests {
                     target: TargetOverride::default(),
                     upgrades: None,
                     timeouts: portal_core::gateway::model::RuleTimeouts::default(),
+                    grpc_web: None,
                 }],
             })
             .unwrap(),
