@@ -35,6 +35,8 @@ struct RawServiceYaml {
     upgrades: Vec<String>,
     #[serde(default)]
     timeouts: Option<RawServiceTimeoutsYaml>,
+    #[serde(default)]
+    grpc_web: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -84,6 +86,8 @@ struct RawRuleYaml {
     upgrades: Option<Vec<String>>,
     #[serde(default)]
     timeouts: Option<RawRuleTimeoutsYaml>,
+    #[serde(default)]
+    grpc_web: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -221,6 +225,7 @@ fn convert_service(raw: RawServiceYaml) -> Result<ServiceTarget, Error> {
         targets,
         upgrades,
         timeouts,
+        grpc_web: raw.grpc_web,
     })
 }
 
@@ -316,6 +321,7 @@ fn convert_rule(raw: RawRuleYaml) -> Result<RoutingRule, Error> {
         target,
         upgrades,
         timeouts,
+        grpc_web: raw.grpc_web,
     })
 }
 
@@ -770,5 +776,29 @@ rules:
                 "expected Validation error for:\n{invalid_yaml}"
             );
         }
+    }
+
+    #[test]
+    fn parses_optional_service_and_rule_grpc_web() {
+        let yaml = r#"
+services:
+  - name: grpc-svc
+    url: h2c://127.0.0.1:50051
+    grpc_web: true
+rules:
+  - name: inherit
+    service: grpc-svc
+    paths:
+      - exact: /pkg.Svc/Inherit
+  - name: disable
+    service: grpc-svc
+    paths:
+      - exact: /pkg.Svc/Disable
+    grpc_web: false
+"#;
+        let cfg = YamlRouteConfigSource::parse_str(yaml).unwrap();
+        assert!(cfg.services[0].grpc_web);
+        assert_eq!(cfg.rules[0].grpc_web, None);
+        assert_eq!(cfg.rules[1].grpc_web, Some(false));
     }
 }

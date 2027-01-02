@@ -29,6 +29,7 @@ services:
       - url: <string>     # required, http://, https://, h2c://, grpc://, or grpcs://
         weight: <u32>     # optional, default: 100 (1..=65535)
     upgrades: [<string>]  # optional, defaults to [] (e.g. ["websocket"])
+    grpc_web: <bool>      # optional, defaults to false; enables gRPC-Web / gRPC-Web-Text translation
     timeouts:             # optional, all values in milliseconds
       connect: <u64>      # optional, TCP/TLS connect timeout (ms); defaults to SERVICE_GATEWAY__TIMEOUTS__CONNECT
       request: <u64>      # optional, response-header TTFB timeout (ms); defaults to SERVICE_GATEWAY__TIMEOUTS__REQUEST
@@ -47,6 +48,7 @@ rules:
       method: <string>    # optional, "" or omitted preserves incoming method
       path: <string>      # optional, "" or omitted preserves incoming path; supports $1/${name} captures
     upgrades: [<string>]  # optional; omitted inherits service.upgrades, [] disables, [websocket] overrides
+    grpc_web: <bool>      # optional; omitted inherits service.grpc_web, true/false overrides
     timeouts:             # optional, all values in milliseconds (inherits service.timeouts when omitted)
       request: <u64>      # optional, response-header TTFB timeout (ms)
       idle: <u64>         # optional, post-header inactivity timeout (ms)

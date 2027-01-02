@@ -703,14 +703,34 @@ impl UpstreamForwarder<ForwardBody> for HyperForwarder {
         } else {
             HopByHopPolicy::StripAll
         };
+        let grpc_web_spec = if request.grpc_web && !is_authorized_upgrade {
+            request
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .and_then(|(_, v)| crate::grpc_web::parse_grpc_web_content_type(v))
+        } else {
+            None
+        };
+
         let mut headers = http::HeaderMap::new();
         copy_sanitized_request_headers(&request, &mut headers, header_policy);
         if let Some(proto) = request.requested_upgrade {
             apply_h1_upgrade_headers(&mut headers, proto);
         }
 
+        let invalid_b64 = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ForwardBody { body, on_upgrade } = request.body;
-        let mut outbound = match Request::builder().method(method).uri(uri).body(body) {
+        let outbound_body = if let Some(spec) = &grpc_web_spec {
+            crate::grpc_web::prepare_grpc_web_request(spec, &mut headers, body, &invalid_b64)
+        } else {
+            body
+        };
+        let mut outbound = match Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(outbound_body)
+        {
             Ok(req) => req,
             Err(err) => {
                 call_guard.finish(Outcome::Failed(Some("invalid_request")));
@@ -746,6 +766,12 @@ impl UpstreamForwarder<ForwardBody> for HyperForwarder {
             match tokio::time::timeout(request_timeout, client.request(outbound)).await {
                 Ok(Ok(resp)) => resp,
                 Ok(Err(err)) => {
+                    if invalid_b64.load(std::sync::atomic::Ordering::Acquire)
+                        || crate::grpc_web::is_invalid_base64_error(&err)
+                    {
+                        call_guard.finish(Outcome::Failed(Some("invalid_request")));
+                        return Err(GatewayError::BadRequest);
+                    }
                     let code = if err.is_connect() {
                         "connect"
                     } else {
@@ -796,7 +822,7 @@ impl UpstreamForwarder<ForwardBody> for HyperForwarder {
         } else {
             HopByHopPolicy::StripAll
         };
-        let resp_headers = sanitize_response_headers(response.headers(), resp_policy);
+        let mut resp_headers = sanitize_response_headers(response.headers(), resp_policy);
 
         if is_101_upgrade && let (Some(client_upgrade), Some(permit)) = (on_upgrade, upgrade_permit)
         {
@@ -830,13 +856,18 @@ impl UpstreamForwarder<ForwardBody> for HyperForwarder {
             });
         }
 
-        let resp_body = IdleTimeoutBody::new(
+        let idle_body = IdleTimeoutBody::new(
             response.into_body(),
             idle_timeout,
             self.shutdown.clone(),
             stream_guard,
-        )
-        .boxed_unsync();
+        );
+
+        let resp_body = if let Some(spec) = &grpc_web_spec {
+            crate::grpc_web::wrap_grpc_web_response(spec, &mut resp_headers, idle_body)
+        } else {
+            idle_body.boxed_unsync()
+        };
 
         Ok(UpstreamResponse {
             status: status.as_u16(),
@@ -867,6 +898,7 @@ impl UpstreamForwarder<ProxyBody> for HyperForwarder {
             body: ForwardBody::new(request.body),
             requested_upgrade: None,
             timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
+            grpc_web: request.grpc_web,
         };
         let resp = <Self as UpstreamForwarder<ForwardBody>>::forward(self, forwarded).await?;
         Ok(UpstreamResponse {
@@ -1426,6 +1458,7 @@ mod tests {
                 allowed_upgrades: vec![],
                 requested_upgrade: None,
                 timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
+                grpc_web: false,
             })
             .await
             .unwrap();
@@ -1526,6 +1559,7 @@ mod tests {
                 allowed_upgrades: vec![],
                 requested_upgrade: None,
                 timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
+                grpc_web: false,
             })
             .instrument(parent_span)
             .await
@@ -1566,6 +1600,7 @@ mod tests {
                 allowed_upgrades: vec![],
                 requested_upgrade: None,
                 timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
+                grpc_web: false,
             })
             .await
             .unwrap_err();
@@ -1592,6 +1627,7 @@ mod tests {
                 allowed_upgrades: vec![],
                 requested_upgrade: None,
                 timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
+                grpc_web: false,
             })
             .await
             .unwrap_err();
@@ -1673,6 +1709,7 @@ mod tests {
                 allowed_upgrades: vec![],
                 requested_upgrade: None,
                 timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
+                grpc_web: false,
             })
             .await
             .unwrap();
@@ -1698,6 +1735,7 @@ mod tests {
                 allowed_upgrades: vec![],
                 requested_upgrade: None,
                 timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
+                grpc_web: false,
             })
             .await
             .unwrap_err();
@@ -1724,6 +1762,7 @@ mod tests {
                 allowed_upgrades: vec![],
                 requested_upgrade: None,
                 timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
+                grpc_web: false,
             })
             .await
             .unwrap_err();
@@ -1930,6 +1969,7 @@ mod tests {
                 body: ForwardBody::with_upgrade(req.into_body(), on_upgrade),
                 requested_upgrade: None,
                 timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
+                grpc_web: false,
             })
             .await
             .unwrap_err();
@@ -2063,6 +2103,7 @@ mod tests {
                                 ),
                                 requested_upgrade: None,
                                 timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
+                                grpc_web: false,
                             })
                             .await
                             .unwrap();
@@ -2174,6 +2215,7 @@ mod tests {
                     body: ForwardBody::with_upgrade(req.into_body(), on_upgrade),
                     requested_upgrade: None,
                     timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
+                    grpc_web: false,
                 })
                 .await;
             if expected_err {
@@ -2252,6 +2294,7 @@ mod tests {
                 requested_upgrade: Some(UpgradeProtocol::WebSocket),
                 body: ForwardBody::with_upgrade(disallowed_req.into_body(), on_upgrade),
                 timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
+                grpc_web: false,
             })
             .await
             .unwrap();
@@ -2289,6 +2332,7 @@ mod tests {
                 requested_upgrade: Some(UpgradeProtocol::WebSocket),
                 body: ForwardBody::with_upgrade(ok_req.into_body(), ok_upgrade),
                 timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
+                grpc_web: false,
             })
             .await
             .unwrap_err();
@@ -2331,6 +2375,7 @@ mod tests {
                                     on_upgrade,
                                 ),
                                 timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
+                                grpc_web: false,
                             })
                             .await
                             .unwrap();
@@ -2555,5 +2600,116 @@ mod tests {
         assert_eq!(active_val, Some(0));
         assert_eq!(duration_count, 1);
         assert!(saw_stream_shed);
+    }
+
+    #[tokio::test]
+    async fn records_invalid_request_metric_on_malformed_grpc_web_text() {
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::error::OTelSdkResult;
+        use opentelemetry_sdk::metrics::MetricResult;
+        use opentelemetry_sdk::metrics::data::{Histogram, ResourceMetrics};
+        use opentelemetry_sdk::metrics::reader::MetricReader;
+        use opentelemetry_sdk::metrics::{ManualReader, SdkMeterProvider};
+
+        #[derive(Clone, Debug)]
+        struct SharedReader(Arc<ManualReader>);
+        impl MetricReader for SharedReader {
+            fn register_pipeline(
+                &self,
+                pipeline: std::sync::Weak<opentelemetry_sdk::metrics::Pipeline>,
+            ) {
+                self.0.register_pipeline(pipeline);
+            }
+            fn collect(&self, rm: &mut ResourceMetrics) -> MetricResult<()> {
+                self.0.collect(rm)
+            }
+            fn force_flush(&self) -> OTelSdkResult {
+                self.0.force_flush()
+            }
+            fn shutdown(&self) -> OTelSdkResult {
+                self.0.shutdown()
+            }
+            fn temporality(
+                &self,
+                kind: opentelemetry_sdk::metrics::InstrumentKind,
+            ) -> opentelemetry_sdk::metrics::Temporality {
+                self.0.temporality(kind)
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let svc = hyper::service::service_fn(
+                    |req: http::Request<hyper::body::Incoming>| async move {
+                        let _ = req.into_body().collect().await;
+                        Ok::<_, std::convert::Infallible>(http::Response::new(empty_body()))
+                    },
+                );
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            }
+        });
+
+        let reader = SharedReader(Arc::new(ManualReader::builder().build()));
+        let meter_provider = SdkMeterProvider::builder()
+            .with_reader(reader.clone())
+            .build();
+        let meter = meter_provider.meter("portal-test");
+        let forwarder =
+            HyperForwarder::with_meter(&meter, Duration::from_secs(1), Duration::from_secs(2))
+                .unwrap();
+
+        let bad_body = http_body_util::Full::new(Bytes::from_static(b"not!valid!b64"))
+            .map_err(|never| match never {})
+            .boxed_unsync();
+        let err = forwarder
+            .forward(UpstreamRequest {
+                rule_name: "web-rule".into(),
+                service_name: "web-svc".into(),
+                method: HttpMethod::Post,
+                upstream_base_url: UpstreamBaseUrl::parse(&format!("h2c://{addr}")).unwrap(),
+                upstream_path: "/pkg.Web/Unary".into(),
+                raw_query: None,
+                headers: vec![("content-type".into(), "application/grpc-web-text".into())],
+                client_ip: None,
+                original_host: None,
+                original_proto: None,
+                allowed_upgrades: vec![],
+                requested_upgrade: None,
+                timeouts: portal_core::gateway::model::ResolvedTimeouts::default(),
+                grpc_web: true,
+                body: ForwardBody::new(bad_body),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err, GatewayError::BadRequest);
+
+        let mut rm = ResourceMetrics {
+            resource: opentelemetry_sdk::Resource::builder_empty().build(),
+            scope_metrics: Vec::new(),
+        };
+        reader.collect(&mut rm).unwrap();
+        let saw_invalid_req = rm.scope_metrics.iter().any(|sm| {
+            sm.metrics.iter().any(|m| {
+                m.name == "http.client.request.duration"
+                    && m.data
+                        .as_any()
+                        .downcast_ref::<Histogram<f64>>()
+                        .is_some_and(|h| {
+                            h.data_points.iter().any(|dp| {
+                                dp.attributes.iter().any(|kv| {
+                                    kv.key.as_str() == "outcome" && kv.value.as_str() == "failed"
+                                }) && dp.attributes.iter().any(|kv| {
+                                    kv.key.as_str() == "error.type"
+                                        && kv.value.as_str() == "invalid_request"
+                                })
+                            })
+                        })
+            })
+        });
+        assert!(saw_invalid_req);
     }
 }
