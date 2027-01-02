@@ -71,15 +71,17 @@ services:
         weight: 100
 ```
 
-### Streaming & Protocol Upgrades
-- **Zero-copy streaming**: Streams request and response bodies concurrently via Hyper without buffering payloads in memory.
+### Streaming, gRPC & Protocol Upgrades
+- **Zero-copy streaming & SSE**: Streams request and response bodies concurrently via Hyper without buffering payloads in memory. Long-lived SSE and streaming responses survive past the response-header `request` timeout as long as chunks arrive within `idle` (`30000` ms default), and close cleanly on `SIGTERM`.
+- **gRPC over HTTP/2**: Supports cleartext HTTP/2 (`h2c://`, `grpc://`) and forced HTTP/2 over TLS (`grpcs://`) upstreams with isolated connection pools, `TE: trailers` preservation, and `application/grpc*` `200 OK` Trailers-Only error mapping.
+- **Opt-in gRPC-Web & gRPC-Web-Text**: Pure-Rust streaming translation for `application/grpc-web(+proto)` and base64 `application/grpc-web-text(+proto)` (`grpc_web: true` per service or rule), packing `Frame::Trailers` and `Trailers-Only` responses into `0x80` frames.
 - **Protocol upgrades**: Supports HTTP/1.1 WebSocket upgrades and HTTP/2 Extended CONNECT (RFC 8441), configurable per service and overridable per rule (`upgrades: ["websocket"]`).
 
 ### Resilience & Protection
-- **Strict timeout ladder**: Enforces `0 < upstream_connect_timeout_ms < upstream_timeout_ms < request_timeout_ms` at boot, plus `upgrade_idle_timeout_ms` for upgraded tunnels.
-- **Load shedding**: Caps in-flight requests (`max_concurrent_requests`) and active upgraded tunnels (`max_concurrent_upgrades`), shedding excess traffic fast with `503`.
+- **Unified 3-timeout model**: Configurable globally (`SERVICE_GATEWAY__TIMEOUTS__{CONNECT,REQUEST,IDLE}`), per service, and per rule in milliseconds (`0 < connect < request`, `idle > 0` defaulting to `30000` ms — [ADR-0005](docs/adr/0005-unified-timeouts-and-grpc-streaming-transport.md)).
+- **Load shedding**: Caps in-flight requests (`max_concurrent_requests`), active streaming responses (`max_concurrent_streams`), and active upgraded tunnels (`max_concurrent_upgrades`), shedding excess traffic fast with `503`.
 - **Connection pooling**: Configurable idle connection pool per upstream host (`upstream_pool_max_idle_per_host`).
-- **Graceful shutdown**: Drains in-flight connections cleanly on `SIGTERM` / `SIGINT`.
+- **Graceful shutdown**: Drains in-flight requests, active streams, and upgraded tunnels cleanly on `SIGTERM` / `SIGINT`.
 
 ### Observability & Operations
 - **OpenTelemetry native**: Traces, RED metrics, and trace-correlated JSON logs exported over OTLP gRPC (`OTEL_EXPORTER_OTLP_ENDPOINT`), with toggleable per-request HTTP telemetry (`SERVICE_GATEWAY__HTTP_TELEMETRY_ENABLED`).
@@ -144,13 +146,13 @@ See [`.env.sample`](.env.sample) for defaults:
 | --- | --- | --- |
 | `SERVICE_HTTP__HOST` / `PORT` | `0.0.0.0` / `8000` | Listener bind address and port |
 | `SERVICE_GATEWAY__CONFIG_PATH` | `portal.yaml` | Path to the declarative YAML manifest |
-| `SERVICE_GATEWAY__UPSTREAM_CONNECT_TIMEOUT_MS` | `2000` | Upstream TCP connect timeout (ms) |
-| `SERVICE_GATEWAY__UPSTREAM_TIMEOUT_MS` | `15000` | Upstream response-header timeout (ms) |
-| `SERVICE_GATEWAY__REQUEST_TIMEOUT_MS` | `30000` | Outer gateway request timeout (ms) |
+| `SERVICE_GATEWAY__TIMEOUTS__CONNECT` | `2000` | Upstream TCP/TLS connect timeout (ms) |
+| `SERVICE_GATEWAY__TIMEOUTS__REQUEST` | `15000` | Upstream response-header TTFB timeout (ms) |
+| `SERVICE_GATEWAY__TIMEOUTS__IDLE` | `30000` | Post-header stream/tunnel inactivity timeout (ms) |
 | `SERVICE_GATEWAY__MAX_CONCURRENT_REQUESTS` | `1024` | Max in-flight requests before `503` load shedding |
 | `SERVICE_GATEWAY__UPSTREAM_POOL_MAX_IDLE_PER_HOST` | `256` | Max idle pooled connections per upstream host |
-| `SERVICE_GATEWAY__UPGRADE_IDLE_TIMEOUT_MS` | `60000` | Idle timeout for upgraded L7 tunnels (ms) |
 | `SERVICE_GATEWAY__MAX_CONCURRENT_UPGRADES` | `1024` | Max active upgraded tunnels before `503` |
+| `SERVICE_GATEWAY__MAX_CONCURRENT_STREAMS` | `1024` | Max active streaming responses before `503` |
 | `SERVICE_GATEWAY__HTTP_TELEMETRY_ENABLED` | `true` | Toggle per-request spans, RED metrics, and access logs |
 
 ---

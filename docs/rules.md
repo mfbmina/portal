@@ -65,10 +65,11 @@ A non-empty list of upstream service definitions.
 | Field | Required | Type | Constraints & Semantics |
 |---|---|---|---|
 | `name` | **Yes** | `string` | Non-empty, unique across `services`. Referenced by `rules[].service`. |
-| `url` | Conditional | `string` | Single-target shorthand (mutually exclusive with `targets`). Must use `http://` or `https://` with an explicit host. Must not contain embedded credentials (`user:pass@`), query strings (`?`), fragments (`#`), backslashes (`\`), or control characters. Trailing `/` is normalized. |
+| `url` | Conditional | `string` | Single-target shorthand (mutually exclusive with `targets`). Must use `http://`, `https://`, `h2c://`, `grpc://`, or `grpcs://` with an explicit host (`h2c://` and `grpc://` force cleartext HTTP/2; `grpcs://` forces HTTP/2 over TLS). Must not contain embedded credentials (`user:pass@`), query strings (`?`), fragments (`#`), backslashes (`\`), or control characters. Trailing `/` is normalized. |
 | `balancer` | No | `string` | Load-balancing algorithm across `targets`: `round_robin` (default), `least_requests`, or `random`. |
 | `targets` | Conditional | `list<object>` | Non-empty list of weighted upstream targets (mutually exclusive with `url`). Each entry requires `url` (same constraints as `services[].url`) and accepts optional `weight` (`1..=65535`, defaults to `100`). |
 | `upgrades` | No | `list<string>` | Optional default HTTP upgrade protocols allowed for rules targeting this service (supported: `"websocket"`, case-insensitive). Omitting `upgrades` or setting `upgrades: []` disables upgrades by default. |
+| `grpc_web` | No | `boolean` | Optional, defaults to `false`. Enables opt-in translation between `application/grpc-web(+proto)` / `application/grpc-web-text(+proto)` clients and HTTP/2 `application/grpc` upstreams (`TE: trailers`, `0x80` trailer framing, and `Trailers-Only` packing). |
 | `timeouts` | No | `object` | Optional per-service timeouts in **milliseconds**: `connect` (`> 0`), `request` (`> connect`), and `idle` (`> 0`, default `30000`). Omitted fields inherit `SERVICE_GATEWAY__TIMEOUTS__*`. |
 
 ### `rules` (required)
@@ -88,6 +89,7 @@ A list of routing rules evaluated against incoming HTTP requests.
 | `target.method` | No | `string` | Uppercase HTTP verb (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`). Omitting it or setting `""` preserves the incoming request method. |
 | `target.path` | No | `string` | Literal path starting with `/` (no `?`, `#`, `\`, `..`, or control characters). Supports `$1` / `${name}` capture expansion when matched via a `paths` `regex`. Omitting it or setting `""` preserves the incoming request path. |
 | `upgrades` | No | `list<string>` | Optional per-rule upgrade protocol override (supported: `"websocket"`, case-insensitive). When omitted, inherits `service.upgrades`. Setting `upgrades: []` explicitly disables upgrades on this rule even if the service enables them. |
+| `grpc_web` | No | `boolean` | Optional per-rule gRPC-Web translation override. When omitted, inherits `service.grpc_web`; setting `true` or `false` explicitly overrides the service default. |
 | `timeouts` | No | `object` | Optional per-rule timeout overrides in **milliseconds**: `request` (`> service.timeouts.connect`) and `idle` (`> 0`). Omitted fields inherit `service.timeouts`. |
 
 ---
